@@ -225,8 +225,9 @@ class ImportDialog(QDialog):
             types_str = "，".join(f"{f.name}:{f.type}" for f in list(ls.table.schema)[:6])
             if ls.table.num_columns > 6:
                 types_str += " …"
+            ignored_note = f" · 已自动忽略 {ls.ignored_trailing_cols} 列表外残留" if ls.ignored_trailing_cols else ""
             self.preview_label.setText(
-                f"数据预览（{os.path.basename(path)} {sheet} — 共 {ls.table.num_rows:,} 行，{ls.table.num_columns} 列 | {types_str}）："
+                f"数据预览（{os.path.basename(path)} {sheet} — 共 {ls.table.num_rows:,} 行，{ls.table.num_columns} 列{ignored_note} | {types_str}）："
             )
         except Exception as exc:  # noqa: BLE001
             self.preview_label.setText(f"预览失败：{exc}")

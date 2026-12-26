@@ -37,7 +37,7 @@ class _SideSourceSelector(QGroupBox):
         lay.setSpacing(6)
 
         mode_row = QHBoxLayout()
-        self.rb_table = QRadioButton("直接选表")
+        self.rb_table = QRadioButton("直接选表 / 视图")
         self.rb_sql = QRadioButton("自定义 Oracle SQL（支持 GROUP BY / 多表相加）")
         self.rb_table.setChecked(True)
         mode_row.addWidget(self.rb_table)
@@ -132,7 +132,7 @@ class CompareWizardDialog(QDialog):
         self.setWindowTitle("⚡ 数据比对向导（支持多表汇总后比对、差异自动标红）")
         self.resize(940, 660)
 
-        tables = self.engine.table_names()
+        tables = self.engine.table_names() + [v for v, _ in self.engine.user_views()]
         root = QVBoxLayout(self)
         root.setSpacing(8)
 

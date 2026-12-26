@@ -66,6 +66,7 @@ class LoadedSheet:
     header_rows_above: list[list] = field(default_factory=list)  # rows above the header (kept for write-back)
     csv_encoding: str = "utf-8-sig"
     csv_delimiter: str = ","
+    ignored_trailing_cols: int = 0                               # count of stray trailing columns ignored
 
 
 class LoadError(Exception):
@@ -195,45 +196,163 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
         return LoadedSheet(pa.table({}), [], above)
     header = list(rows[hr])
     data = rows[hr + 1:]
+    trim = opts.trim
 
     def _is_blank(v) -> bool:
-        return v is None or (isinstance(v, str) and (v.strip() == "" if opts.trim else v == ""))
+        return v is None or (type(v) is str and (v.strip() == "" if trim else v == ""))
 
-    named_positions = [i for i, v in enumerate(header) if cell_to_text(v).strip() != ""]
-    if opts.ignore_nameless_trailing_cols and named_positions:
-        width = named_positions[-1] + 1
-        header = header[:width]
-        data = [list(r[:width]) + [None] * max(0, width - len(r)) for r in data]
+    raw_width = max([len(header)] + [len(r) for r in data]) if data else len(header)
+    header_ext = [header[i] if i < len(header) else None for i in range(raw_width)]
+    has_hdr = [cell_to_text(h).strip() != "" for h in header_ext]
+
+    ignored_cols = 0
+    # Fast path for clean rectangular tables where every column 0..raw_width-1 has a non-empty header
+    if raw_width > 0 and all(has_hdr):
+        width = raw_width
     else:
-        width = max([len(header)] + [len(r) for r in data]) if data else len(header)
-        if any(len(r) != width for r in data):
-            data = [list(r) + [None] * (width - len(r)) for r in data]
+        col_non_blank = [0] * raw_width
+        for r in data:
+            lim = min(len(r), raw_width)
+            for c_idx in range(lim):
+                if not _is_blank(r[c_idx]):
+                    col_non_blank[c_idx] += 1
 
-    # drop trailing (and optionally interior) completely-empty rows
-    def _empty(r):
+        # Always drop trailing columns that have neither header nor data
+        width = raw_width
+        while width > 0 and not has_hdr[width - 1] and col_non_blank[width - 1] == 0:
+            width -= 1
+        non_empty_width = width
+
+        if opts.ignore_nameless_trailing_cols and any(has_hdr[:width]):
+            # 1) Isolated stray headers/cells separated from the main table by >=1 completely empty column (4.2 / S3.7 & S3.1)
+            for g in range(1, width):
+                if not has_hdr[g] and col_non_blank[g] == 0:
+                    if all(
+                        (col_non_blank[c] == 0) or (not has_hdr[c] and col_non_blank[c] <= 2)
+                        for c in range(g + 1, width)
+                    ):
+                        # Verify no nameless column after the gap actually fills >=50% of main rows
+                        main_n = sum(
+                            1 for r in data if any(c0 < len(r) and not _is_blank(r[c0]) for c0 in range(g))
+                        )
+                        if not any(
+                            not has_hdr[c] and main_n >= 2 and col_non_blank[c] >= 2 and col_non_blank[c] * 2 >= main_n
+                            for c in range(g + 1, width)
+                        ):
+                            width = g
+                            break
+
+            while width > 0 and not has_hdr[width - 1] and col_non_blank[width - 1] == 0:
+                width -= 1
+
+            # 2) Contiguous trailing blank-header columns: keep if populated across real data rows (4.1 / S3.5),
+            #    drop if only sparse stray remark cell(s) (S3.1)
+            if any(has_hdr[:width]):
+                last_hdr_idx = max(i for i in range(width) if has_hdr[i])
+                if width > last_hdr_idx + 1:
+                    main_row_flags = [
+                        any(c0 < len(r) and not _is_blank(r[c0]) for c0 in range(last_hdr_idx + 1))
+                        for r in data
+                    ]
+                    n_main = sum(main_row_flags)
+                    while width > last_hdr_idx + 1 and not has_hdr[width - 1]:
+                        c = width - 1
+                        in_main = sum(
+                            1
+                            for r, is_m in zip(data, main_row_flags)
+                            if is_m and c < len(r) and not _is_blank(r[c])
+                        )
+                        out_main = col_non_blank[c] - in_main
+                        keep_col = (
+                            (n_main >= 2 and in_main >= 2 and in_main * 2 >= n_main)
+                            or (n_main == 1 and in_main == 1 and out_main == 0)
+                            or (n_main == 0 and col_non_blank[c] >= 2)
+                        )
+                        if keep_col:
+                            break
+                        width -= 1
+
+            while width > 0 and not has_hdr[width - 1] and col_non_blank[width - 1] == 0:
+                width -= 1
+            ignored_cols = max(0, non_empty_width - width)
+
+    # Zero-copy row width alignment: avoid allocating 1M lists when rows already match `width`!
+    if any(len(r) != width for r in data):
+        data = [
+            (list(r[:width]) + [None] * (width - len(r))) if len(r) < width else list(r[:width])
+            for r in data
+        ]
+
+    def _empty(r) -> bool:
         return all(_is_blank(v) for v in r)
 
-    if opts.skip_empty_rows:
-        data = [r for r in data if not _empty(r)]
-    else:
-        end = len(data)
-        while end and _empty(data[end - 1]):
-            end -= 1
+    # Trim trailing completely-empty rows first
+    end = len(data)
+    while end and _empty(data[end - 1]):
+        end -= 1
+    if end != len(data):
         data = data[:end]
 
-    # drop trailing columns that have no header and no data
-    cols = list(zip(*data)) if data else [() for _ in range(width)]
-    while width and (width > len(header) or cell_to_text(header[width - 1]).strip() == ""):
-        if width - 1 < len(cols) and any(not _is_blank(v) for v in cols[width - 1]):
+    # O(1) tail detector for isolated single-cell stray notes below blank-row gap(s) (4.2 / S3.4)
+    if opts.ignore_nameless_trailing_cols and opts.skip_empty_rows and width >= 2 and len(data) >= 3:
+        def _row_nb(r) -> int:
+            cnt = 0
+            for v in r:
+                if not _is_blank(v):
+                    cnt += 1
+            return cnt
+
+        while len(data) >= 3:
+            t_end = len(data)
+            while t_end > 0 and _empty(data[t_end - 1]):
+                t_end -= 1
+            if t_end == 0 or _row_nb(data[t_end - 1]) > 1:
+                break
+            # Step back at most 2 non-empty rows
+            t_start = t_end - 1
+            if t_start > 0 and not _empty(data[t_start - 1]):
+                if _row_nb(data[t_start - 1]) > 1:
+                    break
+                t_start -= 1
+                if t_start > 0 and not _empty(data[t_start - 1]):
+                    break  # tail block has >=3 contiguous rows -> real data
+            if t_start == 0:
+                break  # no blank-row gap above
+            gap_end = t_start
+            gap_start = gap_end
+            while gap_start > 0 and _empty(data[gap_start - 1]):
+                gap_start -= 1
+            if gap_start == 0:
+                break
+            gap_len = gap_end - gap_start
+            has_multi_above = any(
+                _row_nb(data[k]) >= 2
+                for k in range(max(0, gap_start - 10), gap_start)
+                if not _empty(data[k])
+            )
+            if gap_len >= 2 or has_multi_above:
+                data = data[:gap_start]
+                continue
             break
-        width -= 1
-    header = (header + [""] * width)[:width]
+
+    if opts.skip_empty_rows:
+        # Only rebuild `data` list if there is at least one interior blank row
+        if any(_empty(r) for r in data):
+            data = [r for r in data if not _empty(r)]
+
+    header = header_ext[:width]
     names, originals = make_column_names(header, opts.normalize_names)
+    cols = list(zip(*data)) if data else [() for _ in range(width)]
     arrays = []
     for i in range(width):
         col = list(cols[i]) if i < len(cols) else [None] * len(data)
         arrays.append(build_column(col, opts))
-    return LoadedSheet(pa.Table.from_arrays(arrays, names=names), originals, above)
+    return LoadedSheet(
+        pa.Table.from_arrays(arrays, names=names),
+        originals,
+        above,
+        ignored_trailing_cols=ignored_cols,
+    )
 
 
 # --------------------------------------------------------------------------- excel
@@ -348,7 +467,7 @@ def cache_dir() -> str:
 
 def _cache_key(path: str, sheet: str, opts: LoadOptions) -> str:
     st = os.stat(path)
-    raw = f"v5|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
+    raw = f"v6|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
@@ -411,6 +530,7 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
                     above,
                     csv_encoding=meta.get("csv_encoding", "utf-8-sig"),
                     csv_delimiter=meta.get("csv_delimiter", ","),
+                    ignored_trailing_cols=int(meta.get("ignored_trailing_cols", 0)),
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -431,6 +551,7 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
                         "above": [[_encode_above_cell(c) for c in r] for r in ls.header_rows_above],
                         "csv_encoding": ls.csv_encoding,
                         "csv_delimiter": ls.csv_delimiter,
+                        "ignored_trailing_cols": ls.ignored_trailing_cols,
                     },
                     f,
                     ensure_ascii=False,

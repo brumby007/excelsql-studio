@@ -209,6 +209,47 @@ class Engine:
             self.con.execute(f"DROP TABLE IF EXISTS {qi(name)}")
             self.sources.pop(name.upper(), None)
 
+    def _rewrite_views_for_renamed_table(self, old_name: str, new_name: str) -> None:
+        """Automatically update user views referencing `old_name` so they stay valid after table rename (4.5)."""
+        import sqlglot
+        from sqlglot import exp
+
+        old_u = old_name.strip().upper()
+        new_clean = new_name.strip()
+        if not old_u or not new_clean or old_u == new_clean.upper():
+            return
+        views = self.user_views()
+        if not views:
+            return
+        need_quote = (not bool(_SIMPLE_IDENT_RE.match(new_clean))) or (new_clean.upper() in SQL_RESERVED_WORDS)
+        new_ident = exp.Identifier(this=new_clean, quoted=need_quote)
+        for _vname, vsql in views:
+            try:
+                ast = sqlglot.parse_one(vsql, read="duckdb")
+            except Exception:  # noqa: BLE001
+                continue
+            cte_names = {c.alias.upper() for c in ast.find_all(exp.CTE) if c.alias}
+            if old_u in cte_names:
+                continue
+            changed = False
+            unaliased_hit = False
+            for tbl in ast.find_all(exp.Table):
+                if not tbl.db and tbl.name.upper() == old_u:
+                    if not tbl.alias:
+                        unaliased_hit = True
+                    tbl.set("this", new_ident.copy())
+                    changed = True
+            if unaliased_hit:
+                for col in ast.find_all(exp.Column):
+                    if col.table and col.table.upper() == old_u:
+                        col.set("table", new_ident.copy())
+            if changed and isinstance(ast, exp.Create):
+                ast.set("replace", True)
+                try:
+                    self.con.execute(ast.sql("duckdb"))
+                except Exception:  # noqa: BLE001
+                    pass
+
     def rename_table(self, old: str, new: str) -> None:
         new_clean = new.strip()
         if not new_clean:
@@ -221,6 +262,7 @@ class Engine:
             if src:
                 src.name = new_clean
                 self.sources[new_clean.upper()] = src
+            self._rewrite_views_for_renamed_table(old, new_clean)
 
     def table_names(self) -> list[str]:
         with self.lock:
@@ -391,7 +433,7 @@ class Engine:
             pass
 
     def _sync_catalog_and_dirty(self, kind: str, duck_sql: str) -> None:
-        # 1. ALTER TABLE <old> RENAME TO <new>: migrate source binding without losing file link (M6)
+        # 1. ALTER TABLE <old> RENAME TO <new>: migrate source binding and dependent views (M6, 4.5)
         m_ren = _RENAME_TBL_RE.match(duck_sql)
         if m_ren:
             old_name = _unquote_ident(m_ren.group(1))
@@ -400,6 +442,7 @@ class Engine:
             if src:
                 src.name = new_name
                 self.sources[new_name.upper()] = src
+            self._rewrite_views_for_renamed_table(old_name, new_name)
             return
 
         # 2. DROP TABLE <name>: immediately clean up self.sources (L6)
@@ -475,6 +518,7 @@ class Engine:
         if ext not in (".xlsx", ".xlsm") and ext not in CSV_EXT:
             raise EngineError(f"{ext} 格式不支持直接写回，请使用“另存为”保存为 .xlsx。")
         tbl = self.query_arrow(f"SELECT * FROM {qi(src.name)}")
+        orig_mtime = os.path.getmtime(src.path)
         backup = backup_file(src.path)
         from .exporter import write_back_excel, write_csv
         from .loader import normalize_identifier
@@ -484,25 +528,33 @@ class Engine:
                 orig_map.setdefault(normalize_identifier(o, "").upper(), o)
                 orig_map.setdefault(o.upper(), o)
         headers = [orig_map[col.upper()] if col.upper() in orig_map else col for col in tbl.column_names]
-        if ext in CSV_EXT:
-            write_csv(
-                tbl,
-                src.path,
-                headers=headers,
-                encoding=src.csv_encoding,
-                delimiter=src.csv_delimiter,
-                above=src.above,
-                escape_formulas=escape_csv_formulas,
-            )
-        else:
-            write_back_excel(
-                src.path,
-                src.sheet,
-                tbl,
-                headers,
-                src.above,
-                allow_fast_fallback=allow_fast_fallback,
-            )
+        try:
+            if ext in CSV_EXT:
+                write_csv(
+                    tbl,
+                    src.path,
+                    headers=headers,
+                    encoding=src.csv_encoding,
+                    delimiter=src.csv_delimiter,
+                    above=src.above,
+                    escape_formulas=escape_csv_formulas,
+                )
+            else:
+                write_back_excel(
+                    src.path,
+                    src.sheet,
+                    tbl,
+                    headers,
+                    src.above,
+                    allow_fast_fallback=allow_fast_fallback,
+                )
+        except Exception:
+            if os.path.exists(src.path) and os.path.getmtime(src.path) == orig_mtime and os.path.exists(backup):
+                try:
+                    os.remove(backup)
+                except OSError:
+                    pass
+            raise
         src.file_mtime = os.path.getmtime(src.path)
         src.original_names = headers
         src.col_orig_map = {col.upper(): h for col, h in zip(tbl.column_names, headers)}

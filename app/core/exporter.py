@@ -103,8 +103,12 @@ def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None)
                 ws.write_row(r, 0, [_py(v) for v in above])
                 r += 1
             for out_c, i in enumerate(visible):
-                ws.write(r, out_c, headers[i], f_head)
-                width = max(8, min(40, len(str(headers[i])) * 2 + 2))
+                h_val = headers[i]
+                if h_val is None or h_val == "":
+                    ws.write_blank(r, out_c, None, f_head)
+                else:
+                    ws.write(r, out_c, h_val, f_head)
+                width = max(8, min(40, len(str(h_val or "")) * 2 + 2))
                 ws.set_column(out_c, out_c, width, col_fmt.get(i))
             ws.freeze_panes(r + 1, 0)
             row_in_sheet = r + 1
@@ -141,7 +145,7 @@ def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None)
     wb.close()
 
 
-_CSV_FORMULA_LEAD = ("=", "+", "-", "@")
+_CSV_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
 _SAFE_SIGNED_NUM_RE = None
 
 
@@ -188,8 +192,9 @@ def write_csv(
     with open(path, "w", newline="", encoding=encoding, errors="replace") as f:
         w = csv.writer(f, delimiter=delimiter)
         for pre_row in (above or []):
-            w.writerow([_csv_val(v, escape_formulas=False) for v in pre_row])
-        w.writerow(headers or tbl.column_names)
+            w.writerow([_csv_val(v, escape_formulas=escape_formulas) for v in pre_row])
+        hdr_row = headers if headers is not None else tbl.column_names
+        w.writerow([_csv_val(h, escape_formulas=escape_formulas) for h in hdr_row])
         for batch in tbl.to_batches(BATCH * 4):
             cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
             for r in range(batch.num_rows):
@@ -274,6 +279,13 @@ def write_back_excel(
     titles/cells, column widths, embedded images, and header/data row styles whenever feasible."""
     import openpyxl
 
+    # Enforce embedded-media Pillow protection before any write-back path (including fast fallback) (4.3)
+    if _workbook_has_embedded_media(path) and not _pillow_available():
+        raise RuntimeError(
+            "当前工作簿包含嵌入图片，原地写回并保留图片需要安装 Pillow 库（Win11 离线打包版已内置），"
+            "请先安装 pillow 或使用“另存为”导出数据。"
+        )
+
     keep_vba = path.lower().endswith(".xlsm")
 
     # Fast streaming fallback only for very large single-sheet .xlsx tables (>100k rows)
@@ -293,12 +305,6 @@ def write_back_excel(
             export_xlsx(tmp, [SheetSpec(sheet, tbl, headers=clean_headers, above=above)], progress)
             os.replace(tmp, path)
             return
-
-    if _workbook_has_embedded_media(path) and not _pillow_available():
-        raise RuntimeError(
-            "当前工作簿包含嵌入图片，原地写回并保留图片需要安装 Pillow 库（Win11 离线打包版已内置），"
-            "请先安装 pillow 或使用“另存为”导出数据。"
-        )
 
     wb = openpyxl.load_workbook(path, keep_vba=keep_vba)
     ws = wb[sheet]
