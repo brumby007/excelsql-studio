@@ -6,11 +6,11 @@
 
 ## 核心特性
 
-1. **全程离线、绿色免安装**：所有运行时（64 位 Python 3.12、DuckDB 列式数据库、Calamine Excel 引擎、PyArrow、PySide6 界面库及 VC++ 运行库）均已打包进 `ExcelSQL_Studio_v1.0.0_Win11_x64_离线免安装绿色版.zip`，拷贝至内网电脑解压后双击 **`ExcelSQL_Studio.exe`** 即开即用。
+1. **全程离线、绿色免安装**：所有运行时（64 位 Python 3.12、DuckDB 列式数据库、Calamine Excel 引擎、PyArrow、PySide6 界面库及 VC++ 运行库）均已打包进 Release 附件 `ExcelSQL_Studio_Win11_x64_Offline_Portable.zip`，拷贝至内网电脑解压后双击 **`ExcelSQL_Studio.exe`** 即开即用。
 2. **深度兼容 Oracle SQL 写法**：
    - 集合与连接：`MINUS`、`UNION` / `UNION ALL`、`INTERSECT`、`LEFT / RIGHT / FULL / INNER / CROSS JOIN`、Oracle 传统 `(+)` 外连接
-   - 分组与层级：`GROUP BY`（含 `ROLLUP` / `CUBE` / `GROUPING SETS`）、`HAVING`、`DISTINCT`、`ROWNUM`、`DUAL`、`CONNECT BY LEVEL <= n`、`START WITH ... CONNECT BY PRIOR`、`PIVOT / UNPIVOT`
-   - 常用函数：`NVL`、`NVL2`、`DECODE`（含 `NULL = NULL` 语义）、`LNNVL`、`||` 空值安全拼接、`SUBSTR`（含 0 按 1 与倒数截取）、`INSTR`（含反向及第 N 次出现）、`LPAD/RPAD`、`TRIM/LTRIM/RTRIM`、`REPLACE`、`TRANSLATE`、`INITCAP`、`REGEXP_LIKE / SUBSTR / INSTR / REPLACE / COUNT`、`TO_CHAR`（日期与数字掩码）、`TO_DATE`、`TO_TIMESTAMP`、`TO_NUMBER`、`SYSDATE`、`ADD_MONTHS`、`MONTHS_BETWEEN`、`LAST_DAY`、`NEXT_DAY`（支持中文星期）、`TRUNC`、`ROUND`、`MOD`、`REMAINDER`、`LOG`、`BITAND`、`GREATEST/LEAST`、`LISTAGG`、`WM_CONCAT`、`KEEP (DENSE_RANK FIRST/LAST)`、`RATIO_TO_REPORT` 及全部窗口函数
+   - 分组与层级：`GROUP BY`（含 `ROLLUP` / `CUBE` / `GROUPING SETS`）、`HAVING`、`DISTINCT`、`ROWNUM`、`DUAL`、`CONNECT BY LEVEL <= n`、`START WITH ... CONNECT BY [NOCYCLE] PRIOR`（支持环路 `ORA-01436` 检测）、`PIVOT / UNPIVOT`
+   - 常用函数：`NVL`、`NVL2`、`DECODE`（含 `NULL = NULL` 及 `''` 空串视同 `NULL` 语义）、`LNNVL`、`||` 空值安全拼接、`SUBSTR`（含 0 按 1 与倒数截取）、`INSTR`（含反向及第 N 次出现）、`LPAD/RPAD`、`TRIM/LTRIM/RTRIM`、`REPLACE`、`TRANSLATE`、`INITCAP`、`REGEXP_LIKE / SUBSTR / INSTR / REPLACE / COUNT`（支持第 N 次匹配替换与定位）、`TO_CHAR`（日期双引号中文掩码、季度 `Q` 与数字掩码）、`TO_DATE`、`TO_TIMESTAMP`、`TO_NUMBER`（38 位精确 `DECIMAL` 与格式掩码）、`SYSDATE`、`ADD_MONTHS`、`MONTHS_BETWEEN`、`LAST_DAY`、`NEXT_DAY`（支持中文星期）、`TRUNC`、`ROUND`、`MOD`、`REMAINDER`、`LOG`、`BITAND`、`GREATEST/LEAST`、`LISTAGG`、`WM_CONCAT`、`KEEP (DENSE_RANK FIRST/LAST)`、`RATIO_TO_REPORT` 及全部窗口函数
    - 完整参考手册见 [`docs/oracle_compat.md`](docs/oracle_compat.md)（软件内按 `F1` 可随时查阅）。
 3. **可视化数据比对向导（免写 SQL）**：
    - 左右两侧既可直接选表，也可输入自定义汇总 SQL（如 `A+B+C 某列相加` 或 `A表 GROUP BY 汇总`）与目标表比对；
@@ -18,7 +18,7 @@
 4. **安全的增删改 + 双保存方式**：
    - 支持 `INSERT`、`UPDATE`、`DELETE`、`MERGE INTO`、`CREATE TABLE ... AS SELECT`；
    - 所有修改默认仅作用于**内存副本**（表名显示 `*`），绝不静默篡改原文件；
-   - 保存时同时提供 **「另存为新 Excel / CSV 文件」** 和 **「写回原文件（写回前自动备份原文件，且完整保留多 Sheet 工作簿中的其他工作表）」** 两种方式。
+   - 保存时同时提供 **「另存为新 Excel / CSV 文件」** 和 **「写回原文件」**（写回前自动生成毫秒级不重名备份；完整保留工作簿其他 Sheet、表头上方合并标题区与列宽/表头样式，CSV 写回自动沿用原文件编码、分隔符与前导说明行；目标数据区以计算后的纯数据值写回）。
 5. **百万行级性能**：
    - `python-calamine`（Rust）高速读取 Excel + Parquet 本地指纹缓存（未改动文件二次秒开）；
    - `DuckDB` 多线程列式向量化引擎 + `PyArrow` 零拷贝虚拟滚动表格模型。

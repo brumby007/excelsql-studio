@@ -32,14 +32,18 @@ SUPPORTED_EXT = EXCEL_EXT | CSV_EXT
 
 @dataclass
 class LoadOptions:
-    header_row: int = 1          # 1-based row number of the header line
-    type_mode: str = "auto"      # "auto" | "text"
-    normalize_names: bool = True  # make column names usable without quotes
-    empty_as_null: bool = True   # Oracle semantics: '' is NULL
-    trim: bool = True            # trim leading/trailing blanks of text cells
+    header_row: int = 1            # 1-based row number of the header line
+    type_mode: str = "auto"        # "auto" | "text"
+    normalize_names: bool = True   # make column names usable without quotes
+    empty_as_null: bool = True     # Oracle semantics: '' is NULL
+    trim: bool = True              # trim leading/trailing blanks of text cells
+    skip_empty_rows: bool = True   # skip completely blank rows inside data area
 
     def key(self) -> str:
-        return f"{self.header_row}|{self.type_mode}|{self.normalize_names}|{self.empty_as_null}|{self.trim}"
+        return (
+            f"{self.header_row}|{self.type_mode}|{self.normalize_names}|"
+            f"{self.empty_as_null}|{self.trim}|{self.skip_empty_rows}"
+        )
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "LoadOptions":
@@ -56,8 +60,10 @@ class LoadOptions:
 @dataclass
 class LoadedSheet:
     table: pa.Table
-    original_names: list[str]            # header text exactly as in the file
+    original_names: list[str]                                    # header text exactly as in the file
     header_rows_above: list[list] = field(default_factory=list)  # rows above the header (kept for write-back)
+    csv_encoding: str = "utf-8-sig"
+    csv_delimiter: str = ","
 
 
 class LoadError(Exception):
@@ -160,9 +166,8 @@ def build_column(values: list, opts: LoadOptions) -> pa.Array:
         if integral and (len(valid) == 0 or pc.max(pc.abs(valid)).as_py() < 9.0e15):
             return pc.cast(arr, pa.int64())
         s = _decimal_scale(valid)
-        if s is None:
-            s = 10
-        # exact decimal (like Oracle NUMBER) - avoids 0.1+0.2 != 0.3 surprises
+        s = 10 if s is None else max(s, 6)
+        # exact decimal (like Oracle NUMBER) - avoids 0.1+0.2 != 0.3 surprises while allowing cent/rate updates
         return pc.cast(pc.round(arr, s), pa.decimal128(38, s), safe=False)
 
     if kinds <= {_dt.date, _dt.datetime}:
@@ -188,14 +193,17 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
     if any(len(r) != width for r in data):
         data = [list(r) + [None] * (width - len(r)) for r in data]
 
-    # drop trailing completely-empty rows
+    # drop trailing (and optionally interior) completely-empty rows
     def _empty(r):
-        return all((v is None or v == "") for v in r)
+        return all((v is None or (isinstance(v, str) and (v.strip() == "" if opts.trim else v == ""))) for v in r)
 
-    end = len(data)
-    while end and _empty(data[end - 1]):
-        end -= 1
-    data = data[:end]
+    if opts.skip_empty_rows:
+        data = [r for r in data if not _empty(r)]
+    else:
+        end = len(data)
+        while end and _empty(data[end - 1]):
+            end -= 1
+        data = data[:end]
 
     # drop trailing columns that have no header and no data
     cols = list(zip(*data)) if data else [() for _ in range(width)]
@@ -250,18 +258,28 @@ def read_excel_sheet(path: str, sheet: str, opts: LoadOptions) -> LoadedSheet:
 
 
 # --------------------------------------------------------------------------- csv
-def _decode_bytes(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "gb18030", "utf-16"):
+def _decode_bytes(raw: bytes) -> tuple[str, str]:
+    if raw.startswith(b"\xef\xbb\xbf"):
         try:
-            return raw.decode(enc)
+            return raw.decode("utf-8-sig"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8", "gb18030", "utf-16"):
+        try:
+            return raw.decode(enc), enc
         except UnicodeDecodeError:
             continue
-    return raw.decode("latin-1")
+    return raw.decode("latin-1"), "latin-1"
 
 
 def read_csv(path: str, opts: LoadOptions) -> LoadedSheet:
     with open(path, "rb") as f:
-        text = _decode_bytes(f.read())
+        text, enc = _decode_bytes(f.read())
     sample = text[:65536]
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
@@ -271,7 +289,10 @@ def read_csv(path: str, opts: LoadOptions) -> LoadedSheet:
     rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     if opts.type_mode == "auto":
         rows = [rows[i] if i < opts.header_row else [_guess(v) for v in rows[i]] for i in range(len(rows))]
-    return rows_to_table(rows, opts)
+    ls = rows_to_table(rows, opts)
+    ls.csv_encoding = enc
+    ls.csv_delimiter = delim
+    return ls
 
 
 _NUM_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
@@ -311,8 +332,45 @@ def cache_dir() -> str:
 
 def _cache_key(path: str, sheet: str, opts: LoadOptions) -> str:
     st = os.stat(path)
-    raw = f"v3|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
+    raw = f"v4|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def _encode_above_cell(c) -> dict:
+    if c is None:
+        return {"t": "n"}
+    t = type(c)
+    if t is bool:
+        return {"t": "b", "v": c}
+    if t is int:
+        return {"t": "i", "v": c}
+    if t is float:
+        return {"t": "f", "v": c}
+    if t is _dt.datetime:
+        return {"t": "dt", "v": c.isoformat()}
+    if t is _dt.date:
+        return {"t": "d", "v": c.isoformat()}
+    if t is _dt.time:
+        return {"t": "tm", "v": c.isoformat()}
+    return {"t": "s", "v": str(c)}
+
+
+def _decode_above_cell(obj):
+    if not isinstance(obj, dict):
+        return obj
+    kind = obj.get("t")
+    val = obj.get("v")
+    if kind == "n":
+        return None
+    if kind in ("b", "i", "f", "s"):
+        return val
+    if kind == "dt":
+        return _dt.datetime.fromisoformat(val)
+    if kind == "d":
+        return _dt.date.fromisoformat(val)
+    if kind == "tm":
+        return _dt.time.fromisoformat(val)
+    return val
 
 
 def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True) -> LoadedSheet:
@@ -330,7 +388,14 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
             try:
                 with open(mfile, "r", encoding="utf-8") as f:
                     meta = json.load(f)
-                return LoadedSheet(pq.read_table(pfile), meta["original_names"], meta.get("above", []))
+                above = [[_decode_above_cell(c) for c in r] for r in meta.get("above", [])]
+                return LoadedSheet(
+                    pq.read_table(pfile),
+                    meta["original_names"],
+                    above,
+                    csv_encoding=meta.get("csv_encoding", "utf-8-sig"),
+                    csv_delimiter=meta.get("csv_delimiter", ","),
+                )
             except Exception:  # noqa: BLE001
                 pass
     ext = os.path.splitext(path)[1].lower()
@@ -344,8 +409,16 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
         try:
             pq.write_table(ls.table, pfile)
             with open(mfile, "w", encoding="utf-8") as f:
-                json.dump({"original_names": ls.original_names,
-                           "above": [[cell_to_text(c) for c in r] for r in ls.header_rows_above]}, f, ensure_ascii=False)
+                json.dump(
+                    {
+                        "original_names": ls.original_names,
+                        "above": [[_encode_above_cell(c) for c in r] for r in ls.header_rows_above],
+                        "csv_encoding": ls.csv_encoding,
+                        "csv_delimiter": ls.csv_delimiter,
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
         except Exception:  # noqa: BLE001
             pass
     return ls

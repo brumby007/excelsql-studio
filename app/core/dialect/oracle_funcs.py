@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+QUARTER_PLACEHOLDER = "{__ORA_Q__}"
+
 # Ordered longest-first so HH24 matches before HH, MONTH before MON, etc.
 _DATE_TOKENS: list[tuple[str, str]] = [
     ("SYYYY", "%Y"),
@@ -36,6 +38,7 @@ _DATE_TOKENS: list[tuple[str, str]] = [
     ("IW", "%V"),
     ("WW", "%W"),
     ("D", "%w"),
+    ("Q", QUARTER_PLACEHOLDER),
 ]
 
 _TOKEN_RE = re.compile(
@@ -48,7 +51,32 @@ _TOKEN_MAP = {k.upper(): v for k, v in _DATE_TOKENS}
 def oracle_date_fmt_to_strftime(fmt: str) -> str:
     """Translate an Oracle DATE/TIMESTAMP format mask into DuckDB strftime/strptime."""
     if "%" in fmt:
-        return fmt
+        # SQLGlot may pre-convert YYYY/MM/DD to %Y/%m/%d while leaving "年"/"月" quotes and Q intact
+        out_pre: list[str] = []
+        i = 0
+        n = len(fmt)
+        while i < n:
+            ch = fmt[i]
+            if ch == '"':
+                end_q = fmt.find('"', i + 1)
+                if end_q == -1:
+                    lit = fmt[i + 1:]
+                    i = n
+                else:
+                    lit = fmt[i + 1:end_q]
+                    i = end_q + 1
+                out_pre.append(lit.replace("%", "%%"))
+            elif ch == "%" and i + 1 < n:
+                out_pre.append(fmt[i:i + 2])
+                i += 2
+            elif ch in ("Q", "q") and (i == 0 or not fmt[i - 1].isalpha()) and (i + 1 >= n or not fmt[i + 1].isalpha()):
+                out_pre.append(QUARTER_PLACEHOLDER)
+                i += 1
+            else:
+                out_pre.append(ch)
+                i += 1
+        return "".join(out_pre)
+
     out: list[str] = []
     pos = 0
     while pos < len(fmt):
@@ -111,6 +139,26 @@ def parse_oracle_num_fmt(fmt: str) -> tuple[bool, bool, int, int]:
     first_zero = int_part.find("0")
     zero_width = (len(int_part) - first_zero) if first_zero >= 0 else 0
     return fm, has_comma, zero_width, decimals
+
+
+def parse_oracle_to_number_mask(fmt: str) -> tuple[int, int] | None:
+    """Parse a 2nd-argument Oracle TO_NUMBER mask into (int_digits, dec_digits), or None if unsupported."""
+    s = fmt.strip().upper()
+    if s.startswith("FM"):
+        s = s[2:]
+    for tok in ("MI", "PR", "$", "L", "S", "G", ",", "U", "C"):
+        s = s.replace(tok, "")
+    s = s.replace("D", ".")
+    if not s or s.count(".") > 1:
+        return None
+    if any(c not in ("0", "9", ".") for c in s):
+        return None
+    int_part, dec_part = s.split(".", 1) if "." in s else (s, "")
+    int_digits = sum(1 for c in int_part if c in ("0", "9"))
+    dec_digits = sum(1 for c in dec_part if c in ("0", "9"))
+    if int_digits + dec_digits == 0:
+        return None
+    return int_digits, dec_digits
 
 
 _MACROS_SQL = r"""
@@ -320,14 +368,14 @@ CREATE OR REPLACE MACRO ora_width_bucket(expr, min_v, max_v, num_buckets) AS (
 );
 CREATE OR REPLACE MACRO width_bucket(expr, min_v, max_v, num_buckets) AS ora_width_bucket(expr, min_v, max_v, num_buckets);
 
--- Conversion functions
+-- Conversion functions (DECIMAL(38, 10) preserves up to 28 integer digits + 10 fractional digits without DOUBLE loss)
 CREATE OR REPLACE MACRO ora_to_number(x) AS (
     CASE
         WHEN x IS NULL THEN NULL
         WHEN trim(CAST(x AS VARCHAR)) = '' THEN NULL
-        ELSE CAST(
-            regexp_replace(trim(CAST(x AS VARCHAR)), '[,$¥￥\s]', '', 'g')
-            AS DOUBLE
+        ELSE COALESCE(
+            TRY_CAST(regexp_replace(trim(CAST(x AS VARCHAR)), '[,$¥￥\s]', '', 'g') AS DECIMAL(38, 10)),
+            CAST(CAST(regexp_replace(trim(CAST(x AS VARCHAR)), '[,$¥￥\s]', '', 'g') AS DOUBLE) AS DECIMAL(38, 10))
         )
     END
 );
@@ -370,8 +418,9 @@ CREATE OR REPLACE MACRO ora_to_timestamp(s) AS ora_parse_ts(s),
 
 CREATE OR REPLACE MACRO ora_fmt_to_strftime(fmt) AS (
     replace(replace(replace(replace(replace(replace(replace(replace(
-    replace(replace(replace(replace(replace(replace(replace(replace(
+    replace(replace(replace(replace(replace(replace(replace(replace(replace(
         upper(CAST(fmt AS VARCHAR)),
+        '"', ''),
         'FM', ''),
         'SYYYY', '%Y'),
         'YYYY', '%Y'),
@@ -454,6 +503,10 @@ CREATE OR REPLACE MACRO ora_round_date(d, unit := 'DD') AS (
             CASE WHEN month(CAST(d AS TIMESTAMP)) >= 7
                  THEN make_date(year(CAST(d AS TIMESTAMP)) + 1, 1, 1)
                  ELSE make_date(year(CAST(d AS TIMESTAMP)), 1, 1) END
+        WHEN upper(trim(CAST(unit AS VARCHAR))) IN ('Q', 'QUARTER') THEN
+            CASE WHEN CAST(d AS DATE) >= CAST(date_trunc('quarter', CAST(d AS DATE)) + INTERVAL 1 MONTH + INTERVAL 15 DAY AS DATE)
+                 THEN CAST(date_trunc('quarter', CAST(d AS DATE)) + INTERVAL 3 MONTH AS DATE)
+                 ELSE CAST(date_trunc('quarter', CAST(d AS DATE)) AS DATE) END
         WHEN upper(trim(CAST(unit AS VARCHAR))) IN ('MM', 'MON', 'MONTH') THEN
             CASE WHEN day(CAST(d AS TIMESTAMP)) >= 16
                  THEN CAST(date_trunc('month', CAST(d AS DATE)) + INTERVAL 1 MONTH AS DATE)
@@ -518,10 +571,40 @@ CREATE OR REPLACE MACRO ora_regexp_count(s, pat, pos := 1, flags := '') AS (
     END
 );
 
+-- Exact 1-based start position of the occ-th regex match in s starting at pos (0 if not found)
+CREATE OR REPLACE MACRO ora_re_match_pos(s, pat, pos, occ, flags) AS (
+    CASE
+        WHEN CAST(pos AS BIGINT) < 1 OR CAST(occ AS BIGINT) < 1 THEN 0
+        WHEN CAST(occ AS BIGINT) > len(regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags), 0)) THEN 0
+        ELSE
+            CAST(pos AS BIGINT)
+            + length(array_to_string(
+                list_slice(
+                    regexp_split_to_array(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags)),
+                    1,
+                    CAST(occ AS BIGINT)
+                ),
+                ''
+            ))
+            + CASE
+                WHEN CAST(occ AS BIGINT) <= 1 THEN 0
+                ELSE length(array_to_string(
+                    list_slice(
+                        regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags), 0),
+                        1,
+                        CAST(occ AS BIGINT) - 1
+                    ),
+                    ''
+                ))
+              END
+    END
+);
+
 CREATE OR REPLACE MACRO ora_regexp_replace(s, pat, rep := '', pos := 1, occ := 0, flags := '') AS (
     CASE
         WHEN s IS NULL THEN NULL
         WHEN pat IS NULL OR CAST(pat AS VARCHAR) = '' THEN NULLIF(CAST(s AS VARCHAR), '')
+        WHEN pos IS NULL OR occ IS NULL OR CAST(pos AS BIGINT) < 1 OR CAST(occ AS BIGINT) < 0 THEN NULL
         WHEN CAST(pos AS BIGINT) = 1 AND CAST(occ AS BIGINT) = 0 THEN
             NULLIF(
                 regexp_replace(
@@ -543,24 +626,28 @@ CREATE OR REPLACE MACRO ora_regexp_replace(s, pat, rep := '', pos := 1, occ := 0
                 ),
                 ''
             )
-        WHEN CAST(occ AS BIGINT) = 1 THEN
-            NULLIF(
-                substring(CAST(s AS VARCHAR), 1, CAST(pos AS BIGINT) - 1)
-                || regexp_replace(
-                    substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)),
-                    ora_re_pat(pat, flags),
-                    COALESCE(CAST(rep AS VARCHAR), '')
-                ),
-                ''
-            )
+        WHEN ora_re_match_pos(s, pat, pos, occ, flags) = 0 THEN
+            NULLIF(CAST(s AS VARCHAR), '')
         ELSE
             NULLIF(
-                substring(CAST(s AS VARCHAR), 1, CAST(pos AS BIGINT) - 1)
+                substring(CAST(s AS VARCHAR), 1, ora_re_match_pos(s, pat, pos, occ, flags) - 1)
                 || regexp_replace(
-                    substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)),
+                    list_extract(
+                        regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags), 0),
+                        CAST(occ AS BIGINT)
+                    ),
                     ora_re_pat(pat, flags),
-                    COALESCE(CAST(rep AS VARCHAR), ''),
-                    'g'
+                    COALESCE(CAST(rep AS VARCHAR), '')
+                )
+                || substring(
+                    CAST(s AS VARCHAR),
+                    ora_re_match_pos(s, pat, pos, occ, flags)
+                    + length(
+                        list_extract(
+                            regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags), 0),
+                            CAST(occ AS BIGINT)
+                        )
+                    )
                 ),
                 ''
             )
@@ -569,41 +656,18 @@ CREATE OR REPLACE MACRO ora_regexp_replace(s, pat, rep := '', pos := 1, occ := 0
 
 CREATE OR REPLACE MACRO ora_regexp_instr(s, pat, pos := 1, occ := 1, return_opt := 0, flags := '') AS (
     CASE
-        WHEN s IS NULL OR pat IS NULL OR pos IS NULL OR occ IS NULL THEN NULL
-        WHEN CAST(pos AS BIGINT) < 1 OR CAST(occ AS BIGINT) < 1 THEN 0
-        ELSE (
-            CASE
-                WHEN list_extract(
-                    regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags)),
+        WHEN s IS NULL OR pat IS NULL OR pos IS NULL OR occ IS NULL OR return_opt IS NULL THEN NULL
+        WHEN ora_re_match_pos(s, pat, pos, occ, flags) = 0 THEN 0
+        WHEN CAST(return_opt AS INTEGER) = 0 THEN
+            ora_re_match_pos(s, pat, pos, occ, flags)
+        ELSE
+            ora_re_match_pos(s, pat, pos, occ, flags)
+            + length(
+                list_extract(
+                    regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags), 0),
                     CAST(occ AS BIGINT)
-                ) IS NULL THEN 0
-                WHEN CAST(return_opt AS INTEGER) = 0 THEN
-                    CAST(pos AS BIGINT) - 1 + ora_instr(
-                        substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)),
-                        list_extract(
-                            regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags)),
-                            CAST(occ AS BIGINT)
-                        ),
-                        1,
-                        1
-                    )
-                ELSE
-                    CAST(pos AS BIGINT) - 1 + ora_instr(
-                        substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)),
-                        list_extract(
-                            regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags)),
-                            CAST(occ AS BIGINT)
-                        ),
-                        1,
-                        1
-                    ) + length(
-                        list_extract(
-                            regexp_extract_all(substring(CAST(s AS VARCHAR), CAST(pos AS BIGINT)), ora_re_pat(pat, flags)),
-                            CAST(occ AS BIGINT)
-                        )
-                    )
-            END
-        )
+                )
+            )
     END
 );
 

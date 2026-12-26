@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.engine import Engine, EngineError, TableInfo, qi
+from ..core.engine import Engine, EngineError, TableInfo, qi, sql_ident
 from ..core.exporter import save_table
 from ..core.loader import SUPPORTED_EXT
 from .import_dialog import ImportDialog
@@ -249,8 +249,7 @@ class SourcePanel(QWidget):
             self.previewTableRequested.emit(item.data(0, Qt.UserRole + 1))
         elif kind == "column":
             cname = item.data(0, Qt.UserRole + 1)
-            need_quote = not cname.isidentifier() and any(ch in cname for ch in " ()+-*/.")
-            self.insertSqlRequested.emit(qi(cname) if need_quote else cname)
+            self.insertSqlRequested.emit(sql_ident(cname))
 
     def _find_table_info(self, tname: str) -> TableInfo | None:
         for ti in self.engine.tables():
@@ -266,17 +265,19 @@ class SourcePanel(QWidget):
         if kind == "column":
             cname = item.data(0, Qt.UserRole + 1)
             tname = item.data(0, Qt.UserRole + 2)
+            qc = sql_ident(cname)
+            qt = sql_ident(tname)
             menu = QMenu(self)
-            menu.addAction(f"插入列名 {cname}", lambda: self.insertSqlRequested.emit(cname))
+            menu.addAction(f"插入列名 {cname}", lambda: self.insertSqlRequested.emit(qc))
             menu.addAction(
                 f"按「{cname}」分组统计行数",
                 lambda: self.runSqlTemplateRequested.emit(
-                    f"SELECT {cname}, COUNT(*) AS 记录数\nFROM {tname}\nGROUP BY {cname}\nORDER BY 记录数 DESC;"
+                    f"SELECT {qc}, COUNT(*) AS 记录数\nFROM {qt}\nGROUP BY {qc}\nORDER BY 记录数 DESC;"
                 ),
             )
             menu.addAction(
                 f"查看「{cname}」去重值 (DISTINCT)",
-                lambda: self.runSqlTemplateRequested.emit(f"SELECT DISTINCT {cname} FROM {tname} ORDER BY 1;"),
+                lambda: self.runSqlTemplateRequested.emit(f"SELECT DISTINCT {qc} FROM {qt} ORDER BY 1;"),
             )
             menu.exec(self.tree.viewport().mapToGlobal(pos))
             return
@@ -289,19 +290,20 @@ class SourcePanel(QWidget):
         if not ti:
             return
 
+        qt = sql_ident(tname)
         menu = QMenu(self)
         menu.addAction("预览前 200 行（双击表名）", lambda: self.previewTableRequested.emit(tname))
-        cols_str = ", ".join(c for c, _ in ti.columns) or "*"
+        cols_str = ", ".join(sql_ident(c) for c, _ in ti.columns) or "*"
         menu.addAction(
             "生成 SELECT 查询语句",
-            lambda: self.runSqlTemplateRequested.emit(f"SELECT {cols_str}\nFROM {tname}\nWHERE ROWNUM <= 100;"),
+            lambda: self.runSqlTemplateRequested.emit(f"SELECT {cols_str}\nFROM {qt}\nWHERE ROWNUM <= 100;"),
         )
         if ti.columns:
-            c0 = ti.columns[0][0]
+            c0 = sql_ident(ti.columns[0][0])
             menu.addAction(
                 "生成 GROUP BY 分组汇总模板",
                 lambda: self.runSqlTemplateRequested.emit(
-                    f"SELECT {c0}, COUNT(*) AS 笔数\nFROM {tname}\nGROUP BY {c0}\nORDER BY 笔数 DESC;"
+                    f"SELECT {c0}, COUNT(*) AS 笔数\nFROM {qt}\nGROUP BY {c0}\nORDER BY 笔数 DESC;"
                 ),
             )
         menu.addSeparator()
@@ -351,7 +353,8 @@ class SourcePanel(QWidget):
             "确认写回原文件",
             f"即将把内存中表「{tname}」的当前数据写回原文件：\n{src.path}"
             + (f"\n工作表：{src.sheet}" if src.sheet else "")
-            + "\n\n写回前会自动在同目录的「ExcelSQL_备份」文件夹下生成原文件备份。\n确定继续吗？",
+            + "\n\n说明：其他工作表、表头上方标题合并区与列宽样式将保留；目标数据区中的单元格将以计算后的纯数据值写回。"
+            + "\n写回前会自动在同目录的「ExcelSQL_备份」文件夹下生成不重名的原文件备份。\n确定继续吗？",
         )
         if ans != QMessageBox.Yes:
             return

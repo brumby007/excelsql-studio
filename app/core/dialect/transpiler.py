@@ -9,9 +9,11 @@ from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
 
 from .oracle_funcs import (
+    QUARTER_PLACEHOLDER,
     oracle_date_fmt_to_strftime,
     oracle_trunc_unit,
     parse_oracle_num_fmt,
+    parse_oracle_to_number_mask,
 )
 
 
@@ -477,10 +479,23 @@ def _rewrite_connect_by(select: exp.Select) -> exp.Expression:
                     c.set("this", exp.Identifier(this="LEVEL", quoted=True))
             return select
 
-    # Case 2: Simple single-table START WITH ... CONNECT BY PRIOR parent_col = child_col
+    # Case 2: Single-table START WITH ... CONNECT BY [NOCYCLE] PRIOR parent_col = child_col
     if isinstance(from_.this, exp.Table) and any(isinstance(p, exp.Prior) for p in connect.find_all(exp.Prior)):
         tbl_name = from_.this.sql("duckdb")
         alias = from_.this.alias
+        nocycle = bool(connect.args.get("nocycle"))
+
+        prior_cols = [p.this for p in connect.find_all(exp.Prior) if isinstance(p.this, exp.Column)]
+        if prior_cols:
+            base_key = " || '\x1f' || ".join(
+                f"COALESCE(CAST(__t.{c.this.sql('duckdb')} AS VARCHAR), '\x00')" for c in prior_cols
+            )
+            child_key = " || '\x1f' || ".join(
+                f"COALESCE(CAST(__c.{c.this.sql('duckdb')} AS VARCHAR), '\x00')" for c in prior_cols
+            )
+        else:
+            base_key = "CAST(1 AS VARCHAR)"
+            child_key = "CAST(2 AS VARCHAR)"
 
         def qualify_start(node: exp.Expression) -> exp.Expression:
             if isinstance(node, exp.Column) and not node.table:
@@ -496,20 +511,41 @@ def _rewrite_connect_by(select: exp.Select) -> exp.Expression:
 
         base_where = start_expr.copy().transform(qualify_start).sql("duckdb") if start_expr else "TRUE"
         join_cond = conn_expr.copy().transform(rewrite_prior).sql("duckdb")
+
+        if nocycle:
+            level_expr = (
+                'CASE WHEN __p."LEVEL" >= 10000 '
+                "THEN CAST(error('CONNECT BY 层级深度超过 10000 层上限') AS BIGINT) "
+                'ELSE __p."LEVEL" + 1 END'
+            )
+            cycle_guard = f' AND NOT list_contains(__p."__ora_path", {child_key})'
+        else:
+            level_expr = (
+                f'CASE WHEN list_contains(__p."__ora_path", {child_key}) '
+                "THEN CAST(error('ORA-01436: CONNECT BY 层级数据中存在循环引用（可使用 CONNECT BY NOCYCLE 忽略循环）') AS BIGINT) "
+                'WHEN __p."LEVEL" >= 10000 '
+                "THEN CAST(error('CONNECT BY 层级深度超过 10000 层上限') AS BIGINT) "
+                'ELSE __p."LEVEL" + 1 END'
+            )
+            cycle_guard = ""
+
         cte_sql = (
-            f'WITH RECURSIVE __ora_hier AS ('
-            f'SELECT __t.*, 1 AS "LEVEL" FROM {tbl_name} AS __t WHERE {base_where} '
+            f'WITH RECURSIVE __ora_hier_raw AS ('
+            f'SELECT __t.*, CAST(1 AS BIGINT) AS "LEVEL", ARRAY[{base_key}] AS "__ora_path" '
+            f'FROM {tbl_name} AS __t WHERE {base_where} '
             f'UNION ALL '
-            f'SELECT __c.*, __p."LEVEL" + 1 AS "LEVEL" FROM {tbl_name} AS __c '
-            f'JOIN __ora_hier AS __p ON ({join_cond}) AND __p."LEVEL" < 100'
-            f') SELECT * FROM __ora_hier'
+            f'SELECT __c.*, {level_expr} AS "LEVEL", list_append(__p."__ora_path", {child_key}) AS "__ora_path" '
+            f'FROM {tbl_name} AS __c '
+            f'JOIN __ora_hier_raw AS __p ON ({join_cond}){cycle_guard}'
+            f'), __ora_hier AS (SELECT * EXCLUDE ("__ora_path") FROM __ora_hier_raw) '
+            f'SELECT * FROM __ora_hier'
         )
         cte_parsed = sqlglot.parse_one(cte_sql, read="duckdb")
         select.set("connect", None)
         existing_with = select.args.get("with_")
-        hier_cte = cte_parsed.args["with_"].expressions[0]
+        new_ctes = list(cte_parsed.args["with_"].expressions)
         if existing_with:
-            existing_with.expressions.append(hier_cte)
+            existing_with.expressions.extend(new_ctes)
             existing_with.set("recursive", True)
         else:
             select.set("with_", cte_parsed.args["with_"])
@@ -536,6 +572,14 @@ _DATE_FUNC_NAMES = {
     "ORA_ADD_DAYS",
     "CURRENT_LOCALTIMESTAMP",
     "DATE_TRUNC",
+    "LAST_DAY",
+    "MAKE_DATE",
+}
+
+_PURE_DATE_ONLY_FUNCS = {
+    "ORA_TO_DATE",
+    "ORA_LAST_DAY",
+    "ORA_NEXT_DAY",
     "LAST_DAY",
     "MAKE_DATE",
 }
@@ -587,6 +631,33 @@ def _is_date_expr(node: exp.Expression | None, unqual: dict[str, str], qual: dic
     return False
 
 
+def _is_pure_date_only_expr(node: exp.Expression | None, unqual: dict[str, str], qual: dict[tuple[str, str], str]) -> bool:
+    """True when `node` is a calendar DATE (not TIMESTAMP/SYSDATE)."""
+    if node is None:
+        return False
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, (exp.CurrentDate, exp.LastDay, exp.NextDay, exp.StrToDate, exp.DateStrToDate)):
+        return True
+    if isinstance(node, exp.Cast):
+        return node.to.sql("duckdb").upper() == "DATE"
+    if isinstance(node, exp.Anonymous):
+        return node.name.upper() in _PURE_DATE_ONLY_FUNCS
+    if isinstance(node, exp.Column):
+        cname = node.name.upper()
+        ty = qual.get((node.table.upper(), cname), "") if node.table else unqual.get(cname, "")
+        return ty == "DATE"
+    return False
+
+
+def _is_exact_int_expr(node: exp.Expression | None) -> bool:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Neg):
+        node = node.this
+    return isinstance(node, exp.Literal) and not node.is_string and "." not in str(node.this) and "e" not in str(node.this).lower()
+
+
 def _is_numeric_format_mask(fmt: str) -> bool:
     s = fmt.upper().strip()
     if s.startswith("FM"):
@@ -598,7 +669,7 @@ def _build_num_to_char_expr(val_expr: exp.Expression, fmt: str) -> exp.Expressio
     fm, has_comma, zero_width, decimals = parse_oracle_num_fmt(fmt)
     val_sql = val_expr.sql("duckdb")
     if decimals == 0 and zero_width > 0 and not has_comma:
-        expr_sql = f"CASE WHEN ({val_sql}) IS NULL THEN NULL ELSE printf('%0{zero_width}lld', CAST(round({val_sql}, 0) AS BIGINT)) END"
+        formatted = f"printf('%0{zero_width}lld', CAST(round({val_sql}, 0) AS BIGINT))"
     else:
         comma = "," if has_comma else ""
         spec = f"{{:{comma}.{decimals}f}}"
@@ -606,10 +677,14 @@ def _build_num_to_char_expr(val_expr: exp.Expression, fmt: str) -> exp.Expressio
         if zero_width > 0 and not has_comma:
             total_w = zero_width + (decimals + 1 if decimals > 0 else 0)
             formatted = f"printf('%0{total_w}.{decimals}f', CAST({val_sql} AS DOUBLE))"
-        if not fm and not has_comma and zero_width == 0:
-            expr_sql = f"CASE WHEN ({val_sql}) IS NULL THEN NULL ELSE ' ' || {formatted} END"
-        else:
-            expr_sql = f"CASE WHEN ({val_sql}) IS NULL THEN NULL ELSE {formatted} END"
+    if not fm:
+        expr_sql = (
+            f"CASE WHEN ({val_sql}) IS NULL THEN NULL "
+            f"WHEN ({val_sql}) >= 0 THEN ' ' || {formatted} "
+            f"ELSE {formatted} END"
+        )
+    else:
+        expr_sql = f"CASE WHEN ({val_sql}) IS NULL THEN NULL ELSE {formatted} END"
     return sqlglot.parse_one(expr_sql, read="duckdb")
 
 
@@ -656,8 +731,55 @@ def _rewrite_oracle_types(dt: exp.DataType) -> exp.DataType:
     return dt
 
 
+def _build_to_number_expr(node: exp.ToNumber) -> exp.Expression:
+    fmt_node = node.args.get("format")
+    val_expr = node.this
+    if fmt_node is not None:
+        if not (isinstance(fmt_node, exp.Literal) and fmt_node.is_string):
+            raise TranspileError("TO_NUMBER 的格式掩码参数需为字符串常量")
+        parsed = parse_oracle_to_number_mask(fmt_node.name)
+        if parsed is None:
+            raise TranspileError(f"TO_NUMBER 暂不支持该格式掩码：{fmt_node.name}")
+        int_digits, dec_digits = parsed
+        dec_digits = min(dec_digits, 18)
+        raw_sql = f"ora_to_number({val_expr.sql('duckdb')})"
+        rnd_sql = f"round({raw_sql}, {dec_digits})"
+        if 0 < int_digits < 38:
+            limit_val = 10 ** int_digits
+            sql = (
+                f"CASE WHEN ({raw_sql}) IS NULL THEN NULL "
+                f"WHEN abs({rnd_sql}) >= {limit_val} "
+                f"THEN CAST(error('ORA-01722: 数值超出 TO_NUMBER 格式掩码整数位数') AS DECIMAL(38, {dec_digits})) "
+                f"ELSE CAST({rnd_sql} AS DECIMAL(38, {dec_digits})) END"
+            )
+        else:
+            sql = f"CAST({rnd_sql} AS DECIMAL(38, {dec_digits}))"
+        return sqlglot.parse_one(sql, read="duckdb")
+
+    # 1-argument TO_NUMBER: preserve full 38-digit integer / fixed-decimal precision on literal strings
+    if isinstance(val_expr, exp.Literal) and val_expr.is_string:
+        cleaned = re.sub(r"[,$¥￥\s]", "", val_expr.name.strip())
+        if not cleaned:
+            return exp.Null()
+        m_int = re.match(r"^[+-]?(\d+)$", cleaned)
+        if m_int and 1 <= len(m_int.group(1)) <= 38:
+            return sqlglot.parse_one(f"CAST('{cleaned}' AS DECIMAL(38, 0))", read="duckdb")
+        m_dec = re.match(r"^[+-]?(\d+)\.(\d+)$", cleaned)
+        if m_dec and len(m_dec.group(1)) + len(m_dec.group(2)) <= 38 and len(m_dec.group(2)) <= 18:
+            scale = len(m_dec.group(2))
+            return sqlglot.parse_one(f"CAST('{cleaned}' AS DECIMAL(38, {scale}))", read="duckdb")
+    return _call("ora_to_number", val_expr)
+
+
 def _transform_oracle_ast(ast: exp.Expression, schema: dict[str, dict[str, str]] | None = None) -> exp.Expression:
     unqual, qual = _build_col_type_lookup(ast, schema)
+
+    # Pre-pass (M2): Oracle treats empty string literal '' as NULL (keep '' only for LISTAGG separator)
+    for lit in list(ast.find_all(exp.Literal)):
+        if lit.is_string and lit.this == "":
+            if isinstance(lit.parent, exp.GroupConcat) and lit.arg_key == "separator":
+                continue
+            lit.replace(exp.Null())
 
     # Pass 1: Structural query rewrites (`(+)` outer joins, CONNECT BY, ROWNUM, UPDATE/MERGE SET lhs)
     for sel in list(ast.find_all(exp.Select)):
@@ -690,8 +812,18 @@ def _transform_oracle_ast(ast: exp.Expression, schema: dict[str, dict[str, str]]
             l_date = _is_date_expr(node.this, unqual, qual)
             r_date = _is_date_expr(node.expression, unqual, qual)
             if l_date and not r_date and not isinstance(node.expression, exp.Interval):
+                if _is_pure_date_only_expr(node.this, unqual, qual) and _is_exact_int_expr(node.expression):
+                    return sqlglot.parse_one(
+                        f"(CAST({node.this.sql('duckdb')} AS DATE) + CAST({node.expression.sql('duckdb')} AS INTEGER))",
+                        read="duckdb",
+                    )
                 return _call("ora_add_days", node.this, node.expression)
             if r_date and not l_date and not isinstance(node.this, exp.Interval):
+                if _is_pure_date_only_expr(node.expression, unqual, qual) and _is_exact_int_expr(node.this):
+                    return sqlglot.parse_one(
+                        f"(CAST({node.expression.sql('duckdb')} AS DATE) + CAST({node.this.sql('duckdb')} AS INTEGER))",
+                        read="duckdb",
+                    )
                 return _call("ora_add_days", node.expression, node.this)
 
         if isinstance(node, exp.Sub):
@@ -700,6 +832,11 @@ def _transform_oracle_ast(ast: exp.Expression, schema: dict[str, dict[str, str]]
             if l_date and r_date:
                 return _call("ora_days_between", node.this, node.expression)
             if l_date and not r_date and not isinstance(node.expression, exp.Interval):
+                if _is_pure_date_only_expr(node.this, unqual, qual) and _is_exact_int_expr(node.expression):
+                    return sqlglot.parse_one(
+                        f"(CAST({node.this.sql('duckdb')} AS DATE) - CAST({node.expression.sql('duckdb')} AS INTEGER))",
+                        read="duckdb",
+                    )
                 return _call("ora_add_days", node.this, exp.Neg(this=node.expression.copy()))
 
         # Null-safe Oracle `||` and `CONCAT(a, b)`
@@ -826,7 +963,7 @@ def _transform_oracle_ast(ast: exp.Expression, schema: dict[str, dict[str, str]]
                 return exp.Cast(this=_call("ora_round_date", node.this), to=exp.DataType.build("DATE"))
 
         # TO_CHAR / TO_DATE / TO_TIMESTAMP / TO_NUMBER
-        if isinstance(node, exp.ToChar):
+        if isinstance(node, (exp.ToChar, exp.TimeToStr)):
             fmt_node = node.args.get("format")
             if fmt_node is None:
                 if _is_date_expr(node.this, unqual, qual):
@@ -836,11 +973,13 @@ def _transform_oracle_ast(ast: exp.Expression, schema: dict[str, dict[str, str]]
                 fmt_str = fmt_node.name
                 if _is_numeric_format_mask(fmt_str):
                     return _build_num_to_char_expr(node.this, fmt_str)
-                sfmt = oracle_date_fmt_to_strftime(fmt_str).replace("'", "''")
-                return sqlglot.parse_one(
-                    f"strftime(COALESCE(TRY_CAST({node.this.sql('duckdb')} AS TIMESTAMP), ora_parse_ts({node.this.sql('duckdb')})), '{sfmt}')",
-                    read="duckdb",
-                )
+                raw_sfmt = oracle_date_fmt_to_strftime(fmt_str)
+                sfmt = raw_sfmt.replace("'", "''")
+                ts_sql = f"COALESCE(TRY_CAST({node.this.sql('duckdb')} AS TIMESTAMP), ora_parse_ts({node.this.sql('duckdb')}))"
+                res_sql = f"strftime({ts_sql}, '{sfmt}')"
+                if QUARTER_PLACEHOLDER in raw_sfmt:
+                    res_sql = f"replace({res_sql}, '{QUARTER_PLACEHOLDER}', CAST(quarter({ts_sql}) AS VARCHAR))"
+                return sqlglot.parse_one(res_sql, read="duckdb")
             return sqlglot.parse_one(
                 f"strftime(CAST({node.this.sql('duckdb')} AS TIMESTAMP), ora_fmt_to_strftime({fmt_node.sql('duckdb')}))",
                 read="duckdb",
@@ -871,7 +1010,7 @@ def _transform_oracle_ast(ast: exp.Expression, schema: dict[str, dict[str, str]]
             )
 
         if isinstance(node, exp.ToNumber):
-            return _call("ora_to_number", node.this)
+            return _build_to_number_expr(node)
 
         # ADD_MONTHS / MONTHS_BETWEEN / LAST_DAY / NEXT_DAY
         if isinstance(node, exp.AddMonths):

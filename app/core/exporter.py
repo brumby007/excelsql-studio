@@ -141,88 +141,221 @@ def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None)
     wb.close()
 
 
-def write_csv(tbl: pa.Table, path: str, headers: list[str] | None = None, encoding: str = "utf-8-sig",
-              progress: ProgressFn = None) -> None:
+_CSV_FORMULA_LEAD = ("=", "+", "-", "@")
+_SAFE_SIGNED_NUM_RE = None
+
+
+def _sanitize_csv_cell(s: str) -> str:
+    global _SAFE_SIGNED_NUM_RE
+    if not s or not s.startswith(_CSV_FORMULA_LEAD):
+        return s
+    if s[0] in ("+", "-"):
+        import re
+        if _SAFE_SIGNED_NUM_RE is None:
+            _SAFE_SIGNED_NUM_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+        if _SAFE_SIGNED_NUM_RE.match(s):
+            return s
+    return "'" + s
+
+
+def _csv_val(v, escape_formulas: bool = False):
+    if v is None:
+        return ""
+    if isinstance(v, decimal.Decimal):
+        s = format(v, "f")
+        return s.rstrip("0").rstrip(".") if "." in s else s
+    if isinstance(v, _dt.datetime):
+        return v.strftime("%Y-%m-%d %H:%M:%S") if not v.microsecond else v.isoformat(sep=" ")
+    if isinstance(v, _dt.date):
+        return v.isoformat()
+    if isinstance(v, str):
+        return _sanitize_csv_cell(v) if escape_formulas else v
+    return v
+
+
+def write_csv(
+    tbl: pa.Table,
+    path: str,
+    headers: list[str] | None = None,
+    encoding: str = "utf-8-sig",
+    delimiter: str = ",",
+    above: list[list] | None = None,
+    escape_formulas: bool = False,
+    progress: ProgressFn = None,
+) -> None:
     total = tbl.num_rows or 1
     done = 0
     with open(path, "w", newline="", encoding=encoding, errors="replace") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, delimiter=delimiter)
+        for pre_row in (above or []):
+            w.writerow([_csv_val(v, escape_formulas=False) for v in pre_row])
         w.writerow(headers or tbl.column_names)
         for batch in tbl.to_batches(BATCH * 4):
             cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
             for r in range(batch.num_rows):
-                row = []
-                for c in cols:
-                    v = c[r]
-                    if v is None:
-                        row.append("")
-                    elif isinstance(v, _dt.datetime):
-                        row.append(v.strftime("%Y-%m-%d %H:%M:%S") if not v.microsecond else v.isoformat(sep=" "))
-                    else:
-                        row.append(v)
-                w.writerow(row)
+                w.writerow([_csv_val(c[r], escape_formulas=escape_formulas) for c in cols])
             done += batch.num_rows
             if progress:
                 progress(done, total)
 
 
-def save_table(tbl: pa.Table, path: str, sheet_name: str = "Sheet1", progress: ProgressFn = None) -> None:
+def save_table(
+    tbl: pa.Table,
+    path: str,
+    sheet_name: str = "Sheet1",
+    escape_csv_formulas: bool = False,
+    progress: ProgressFn = None,
+) -> None:
     ext = os.path.splitext(path)[1].lower()
     if ext in (".csv", ".txt"):
-        write_csv(tbl, path, progress=progress)
+        write_csv(tbl, path, escape_formulas=escape_csv_formulas, progress=progress)
+    elif ext == ".tsv":
+        write_csv(tbl, path, delimiter="\t", escape_formulas=escape_csv_formulas, progress=progress)
     else:
         export_xlsx(path, [SheetSpec(sheet_name, tbl)], progress)
 
 
-def write_back_excel(path: str, sheet: str, tbl: pa.Table, headers: list[str], above: list[list],
-                     progress: ProgressFn = None) -> None:
-    """Replace one sheet of an existing workbook with `tbl` (values only), keeping other sheets."""
-    from python_calamine import CalamineWorkbook
-    wbc = CalamineWorkbook.from_path(path)
-    try:
-        sheet_names = list(wbc.sheet_names)
-    finally:
-        try:
-            wbc.close()
-        except Exception:  # noqa: BLE001
-            pass
+def _snapshot_style(cell) -> dict | None:
+    from copy import copy
+    if not cell.has_style:
+        return None
+    return {
+        "font": copy(cell.font),
+        "fill": copy(cell.fill),
+        "border": copy(cell.border),
+        "alignment": copy(cell.alignment),
+        "number_format": cell.number_format,
+    }
 
-    if sheet_names == [sheet] and path.lower().endswith(".xlsx"):
-        # single-sheet workbook: rewrite quickly with xlsxwriter
-        tmp = path + ".~tmp.xlsx"
-        export_xlsx(tmp, [SheetSpec(sheet, tbl, headers=headers, above=above)], progress)
-        os.replace(tmp, path)
-        return
 
+def _apply_style(cell, st: dict | None, override_num_fmt: str | None = None) -> None:
+    if st is not None:
+        cell.font = st["font"]
+        cell.fill = st["fill"]
+        cell.border = st["border"]
+        cell.alignment = st["alignment"]
+        cell.number_format = override_num_fmt or st["number_format"]
+    elif override_num_fmt:
+        cell.number_format = override_num_fmt
+
+
+def write_back_excel(
+    path: str,
+    sheet: str,
+    tbl: pa.Table,
+    headers: list[str],
+    above: list[list],
+    progress: ProgressFn = None,
+) -> None:
+    """Write `tbl` back into `sheet` of `path`, preserving other sheets, above-header merged
+    titles/cells, column widths, and header/data row styles whenever feasible."""
     import openpyxl
+
     keep_vba = path.lower().endswith(".xlsm")
+
+    # Fast streaming fallback only for very large tables (>100k rows)
+    if tbl.num_rows > 100_000:
+        from python_calamine import CalamineWorkbook
+        wbc = CalamineWorkbook.from_path(path)
+        try:
+            sheet_names = list(wbc.sheet_names)
+        finally:
+            try:
+                wbc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if sheet_names == [sheet] and path.lower().endswith(".xlsx"):
+            tmp = path + ".~tmp.xlsx"
+            export_xlsx(tmp, [SheetSpec(sheet, tbl, headers=headers, above=above)], progress)
+            os.replace(tmp, path)
+            return
+
     wb = openpyxl.load_workbook(path, keep_vba=keep_vba)
-    old = wb[sheet]
-    idx = wb.index(old)
-    ws = wb.create_sheet(title="__excelsql_tmp__", index=idx)
-    for row in above:
-        ws.append([_py(v) for v in row])
-    ws.append(list(headers))
-    date_cols = [i for i, f in enumerate(tbl.schema) if pa.types.is_date(f.type)]
-    ts_cols = [i for i, f in enumerate(tbl.schema) if pa.types.is_timestamp(f.type)]
-    start = len(above) + 2
+    ws = wb[sheet]
+    hr = len(above) + 1
+    old_max_row = ws.max_row or 0
+    old_max_col = ws.max_column or 0
+    new_ncols = len(headers)
+
+    # Snapshot header styles (by header name and by 1-based column index) and first-data-row styles
+    hdr_style_by_name: dict[str, dict | None] = {}
+    hdr_style_by_col: dict[int, dict | None] = {}
+    data_style_by_col: dict[int, dict | None] = {}
+    if old_max_row >= hr:
+        for c_idx in range(1, old_max_col + 1):
+            hc = ws.cell(row=hr, column=c_idx)
+            st = _snapshot_style(hc)
+            hdr_style_by_col[c_idx] = st
+            if hc.value is not None:
+                hdr_style_by_name[str(hc.value).strip().upper()] = st
+    if old_max_row >= hr + 1:
+        for c_idx in range(1, old_max_col + 1):
+            data_style_by_col[c_idx] = _snapshot_style(ws.cell(row=hr + 1, column=c_idx))
+
+    fallback_hdr_style = hdr_style_by_col.get(1)
+    fallback_data_style = data_style_by_col.get(1)
+
+    # Unmerge ONLY merged ranges touching header/data rows (>= hr), keeping above-header title merges intact!
+    for m_range in list(ws.merged_cells.ranges):
+        if m_range.max_row >= hr:
+            ws.unmerge_cells(str(m_range))
+
+    # If the sheet originally had no rows above hr (e.g. newly constructed), ensure `above` cells exist
+    if old_max_row < len(above):
+        for r_idx, row_vals in enumerate(above, start=1):
+            for c_idx, val in enumerate(row_vals, start=1):
+                ws.cell(row=r_idx, column=c_idx, value=_py(val))
+
+    # Write header row (preserving original header font/fill/border/alignment)
+    for c_idx, h_text in enumerate(headers, start=1):
+        cell = ws.cell(row=hr, column=c_idx)
+        cell.value = h_text
+        st = hdr_style_by_name.get(str(h_text).strip().upper()) or hdr_style_by_col.get(c_idx) or fallback_hdr_style
+        _apply_style(cell, st)
+    for extra_c in range(new_ncols + 1, old_max_col + 1):
+        c = ws.cell(row=hr, column=extra_c)
+        c.value = None
+
+    # Precompute column date/timestamp format overrides
+    col_num_fmt: dict[int, str | None] = {}
+    for i, f in enumerate(tbl.schema, start=1):
+        if pa.types.is_date(f.type):
+            col_num_fmt[i] = "yyyy-mm-dd"
+        elif pa.types.is_timestamp(f.type):
+            col_num_fmt[i] = "yyyy-mm-dd hh:mm:ss"
+        else:
+            col_num_fmt[i] = None
+
+    col_data_style = {
+        c_idx: (data_style_by_col.get(c_idx) or fallback_data_style)
+        for c_idx in range(1, new_ncols + 1)
+    }
+
+    # Write data rows in-place
+    cur_row = hr + 1
     total = tbl.num_rows or 1
     done = 0
     for batch in tbl.to_batches(BATCH):
         cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
         for r in range(batch.num_rows):
-            ws.append([_py(c[r]) for c in cols])
+            for c_idx in range(1, new_ncols + 1):
+                cell = ws.cell(row=cur_row, column=c_idx)
+                val = _py(cols[c_idx - 1][r])
+                cell.value = val
+                if isinstance(val, str) and val.startswith("="):
+                    cell.data_type = "s"
+                _apply_style(cell, col_data_style[c_idx], col_num_fmt.get(c_idx))
+            for extra_c in range(new_ncols + 1, old_max_col + 1):
+                ws.cell(row=cur_row, column=extra_c).value = None
+            cur_row += 1
         done += batch.num_rows
         if progress:
             progress(done, total)
-    for i in date_cols + ts_cols:
-        fmt = "yyyy-mm-dd" if i in date_cols else "yyyy-mm-dd hh:mm:ss"
-        for row in ws.iter_rows(min_row=start, min_col=i + 1, max_col=i + 1):
-            for cell in row:
-                cell.number_format = fmt
-    wb.remove(old)
-    ws.title = sheet
-    wb.active = idx
+
+    new_last_row = cur_row - 1
+    if old_max_row > new_last_row:
+        ws.delete_rows(new_last_row + 1, old_max_row - new_last_row)
+
     tmp = path + ".~tmp" + os.path.splitext(path)[1]
     wb.save(tmp)
     os.replace(tmp, path)

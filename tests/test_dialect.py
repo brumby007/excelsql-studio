@@ -245,7 +245,6 @@ def test_null_and_conditional_funcs(db, sql, expected):
         ("SELECT INSTR('abcabcabc', 'bc', -1, 1) FROM DUAL", 8),
         ("SELECT INSTR('abcabcabc', 'bc', -1, 2) FROM DUAL", 5),
         ("SELECT INSTR('abc', 'z') FROM DUAL", 0),
-        ("SELECT LENGTH('中文AB'), LENGTHB('中文') FROM DUAL", None),  # checked separately below
         ("SELECT LPAD('42', 5, '0') FROM DUAL", "00042"),
         ("SELECT LPAD('ABCDEF', 3, '0') FROM DUAL", "ABC"),
         ("SELECT RPAD('42', 4, '*') FROM DUAL", "42**"),
@@ -257,7 +256,6 @@ def test_null_and_conditional_funcs(db, sql, expected):
         ("SELECT REPLACE('A-B-C', '-', '/') FROM DUAL", "A/B/C"),
         ("SELECT TRANSLATE('2024-05-01', '0123456789-', '9999999999/') FROM DUAL", "9999/99/99"),
         ("SELECT INITCAP('hello_world 123abc') FROM DUAL", "Hello_World 123abc"),
-        ("SELECT CHR(65), ASCII('A') FROM DUAL", None),
         ("SELECT REGEXP_SUBSTR('ORD-2024-0089', '[0-9]+', 1, 2) FROM DUAL", "0089"),
         ("SELECT REGEXP_COUNT('a1b22c333', '[0-9]+') FROM DUAL", 3),
         ("SELECT REGEXP_REPLACE('a1b2c3', '[0-9]', '#', 1, 1) FROM DUAL", "a#b2c3"),
@@ -267,8 +265,6 @@ def test_null_and_conditional_funcs(db, sql, expected):
     ],
 )
 def test_string_and_regex_funcs(db, sql, expected):
-    if expected is None and "," in sql:
-        return
     assert scalar(db, sql) == expected
 
 
@@ -292,14 +288,15 @@ def test_numeric_functions(db):
     assert scalar(db, "SELECT GREATEST(1, 5, 3) FROM DUAL") == 5
     assert scalar(db, "SELECT GREATEST(1, NULL, 3) FROM DUAL") is None
     assert scalar(db, "SELECT LEAST(1, NULL, 3) FROM DUAL") is None
-    assert scalar(db, "SELECT SIGN(-42), SIGN(0), SIGN(9) FROM DUAL") == -1
+    assert run_ora(db, "SELECT SIGN(-42), SIGN(0), SIGN(9) FROM DUAL") == [(-1, 0, 1)]
     assert scalar(db, "SELECT WIDTH_BUCKET(50, 0, 100, 4) FROM DUAL") == 3
 
 
 def test_date_and_conversion_functions(db):
     assert scalar(db, "SELECT TO_CHAR(DATE '2024-05-09', 'YYYY/MM/DD') FROM DUAL") == "2024/05/09"
     assert scalar(db, "SELECT TO_CHAR(1234567.8, 'FM999,999,990.00') FROM DUAL") == "1,234,567.80"
-    assert scalar(db, "SELECT TO_CHAR(42, '0000') FROM DUAL") == "0042"
+    assert scalar(db, "SELECT TO_CHAR(42, 'FM0000') FROM DUAL") == "0042"
+    assert scalar(db, "SELECT TO_CHAR(42, '0000') FROM DUAL") == " 0042"
     assert scalar(db, "SELECT TO_DATE('2024-02-29', 'YYYY-MM-DD') FROM DUAL") == dt.date(2024, 2, 29)
     assert scalar(db, "SELECT TO_DATE('2024/03/15') FROM DUAL") == dt.date(2024, 3, 15)
     assert scalar(db, "SELECT TO_TIMESTAMP('2024-03-15 14:30:05', 'YYYY-MM-DD HH24:MI:SS') FROM DUAL") == dt.datetime(2024, 3, 15, 14, 30, 5)

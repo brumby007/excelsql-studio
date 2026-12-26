@@ -53,7 +53,8 @@ def format_cell(v) -> str:
             return f"{int(v)}"
         return f"{v:.10g}"
     if isinstance(v, decimal.Decimal):
-        return str(v)
+        s = format(v, "f")
+        return s.rstrip("0").rstrip(".") if "." in s else s
     if isinstance(v, _dt.datetime):
         if v.hour == 0 and v.minute == 0 and v.second == 0 and v.microsecond == 0:
             return v.strftime("%Y-%m-%d")

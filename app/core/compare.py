@@ -144,7 +144,7 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
                                 f"建议先 GROUP BY 汇总。")
 
     out_cols: list[str] = [f"CASE WHEN L.__lp IS NULL THEN '仅右表' WHEN R.__rp IS NULL THEN '仅左表' "
-                           f"WHEN NOT ({{all_eq}}) THEN '不一致' ELSE '一致' END AS {qi(STATUS_COL)}"]
+                           f"WHEN NOT COALESCE(({{all_eq}}), FALSE) THEN '不一致' ELSE '一致' END AS {qi(STATUS_COL)}"]
     used = {STATUS_COL.upper()}
 
     def uniq(n):
@@ -184,7 +184,11 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
             if spec.null_as_zero:
                 ln, rn = f"COALESCE({ln}, 0)", f"COALESCE({rn}, 0)"
             if tol > 0:
-                eq = f"(({ln}) IS NULL AND ({rn}) IS NULL OR abs(CAST({ln} AS DOUBLE) - CAST({rn} AS DOUBLE)) <= {tol!r} + 1e-9)"
+                eq = (
+                    f"((({ln}) IS NULL AND ({rn}) IS NULL) OR "
+                    f"(({ln}) IS NOT NULL AND ({rn}) IS NOT NULL AND "
+                    f"abs(CAST({ln} AS DOUBLE) - CAST({rn} AS DOUBLE)) <= {tol!r} + 1e-9))"
+                )
             else:
                 eq = f"(({ln}) IS NOT DISTINCT FROM ({rn}))"
             n_diff = uniq(f"差值_{la}")
@@ -192,7 +196,7 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
         else:
             eq = f"({_text_expr(lc, lty, spec)} IS NOT DISTINCT FROM {_text_expr(rc, rty, spec)})"
         flag = f"__diff_{i}"
-        out_cols.append(f"(L.__lp IS NOT NULL AND R.__rp IS NOT NULL AND NOT {eq}) AS {qi(flag)}")
+        out_cols.append(f"(L.__lp IS NOT NULL AND R.__rp IS NOT NULL AND NOT COALESCE({eq}, FALSE)) AS {qi(flag)}")
         highlight[n_left] = flag
         highlight[n_right] = flag
         hidden.add(flag)

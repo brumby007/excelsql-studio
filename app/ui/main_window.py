@@ -29,7 +29,7 @@ from ..core.compare import CompareSpec
 from ..core.engine import Engine, EngineError, ExecResult, qi
 from ..core.exporter import SheetSpec, export_xlsx
 from ..core.loader import LoadOptions, SUPPORTED_EXT
-from ..core.workspace import Workspace, WorkspaceSource
+from ..core.workspace import Workspace, WorkspaceSource, decode_arrow_table, encode_arrow_table
 from .compare_wizard import CompareWizardDialog
 from .import_dialog import ImportDialog
 from .result_view import ResultArea
@@ -467,6 +467,18 @@ class MainWindow(QMainWindow):
                 return
             if not path.lower().endswith(".esql"):
                 path += ".esql"
+
+        all_tables = self.engine.tables()
+        derived_list: list[dict] = []
+        dirty_overrides: dict[str, str] = {}
+        for ti in all_tables:
+            if ti.source is None:
+                tbl = self.engine.query_arrow(f"SELECT * FROM {qi(ti.name)}")
+                derived_list.append({"name": ti.name, "parquet_b64": encode_arrow_table(tbl)})
+            elif ti.source.dirty:
+                tbl = self.engine.query_arrow(f"SELECT * FROM {qi(ti.name)}")
+                dirty_overrides[ti.name] = encode_arrow_table(tbl)
+
         ws = Workspace(
             sources=[
                 WorkspaceSource(
@@ -475,21 +487,37 @@ class MainWindow(QMainWindow):
                     name=ti.name,
                     options=ti.source.options.to_dict(),
                 )
-                for ti in self.engine.tables()
+                for ti in all_tables
                 if ti.source is not None
             ],
             scripts=self.editor_area.export_scripts(),
             compares=[c.to_dict() for c in self.saved_compares],
             mode=self.engine.mode,
+            derived_tables=derived_list,
+            dirty_overrides=dirty_overrides,
         )
         try:
             ws.save(path)
             self.workspace_path = path
-            self.status_msg.setText(f"✔ 工作区已保存：{path}")
+            note = "（已一并保存中间表与内存修改快照；原 Excel 文件未改动）" if (derived_list or dirty_overrides) else ""
+            self.status_msg.setText(f"✔ 工作区已保存：{path}{note}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "保存工作区失败", str(exc))
 
     def open_workspace(self) -> None:
+        dirty = [ti.name for ti in self.engine.tables() if ti.source and ti.source.dirty]
+        if dirty:
+            ans = QMessageBox.question(
+                self,
+                "有未保存的表修改",
+                "当前工作区中以下表在内存中有未写回原文件的修改：\n\n"
+                + "、".join(dirty)
+                + "\n\n打开新工作区将替换当前内存表。确定继续吗？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
         path, _ = QFileDialog.getOpenFileName(self, "打开工作区", "", "ExcelSQL 工作区 (*.esql)")
         if path:
             self._load_workspace_file(path)
@@ -508,9 +536,22 @@ class MainWindow(QMainWindow):
                 missing.append(s.path)
                 continue
             try:
-                self.engine.add_source(s.path, s.sheet, s.name, LoadOptions.from_dict(s.options), replace=True)
+                info = self.engine.add_source(s.path, s.sheet, s.name, LoadOptions.from_dict(s.options), replace=True)
+                if info.name in ws.dirty_overrides:
+                    self.engine.put_arrow_table(info.name, decode_arrow_table(ws.dirty_overrides[info.name]))
+                    info.dirty = True
             except Exception as exc:  # noqa: BLE001
                 missing.append(f"{s.path} ({exc})")
+
+        for dt_item in ws.derived_tables:
+            dname = dt_item.get("name")
+            b64 = dt_item.get("parquet_b64")
+            if dname and b64:
+                try:
+                    self.engine.put_arrow_table(dname, decode_arrow_table(b64))
+                except Exception as exc:  # noqa: BLE001
+                    missing.append(f"中间表 {dname} ({exc})")
+
         self.editor_area.load_scripts(ws.scripts)
         self.saved_compares = [CompareSpec.from_dict(d) for d in ws.compares]
         idx = 0 if ws.mode == "oracle" else 1
@@ -518,7 +559,7 @@ class MainWindow(QMainWindow):
         self.workspace_path = path
         self._sync_catalog()
         if missing:
-            QMessageBox.warning(self, "部分数据源未找到", "以下文件未能加载：\n" + "\n".join(missing))
+            QMessageBox.warning(self, "部分数据源未找到", "以下文件或表未能加载：\n" + "\n".join(missing))
         self.status_msg.setText(f"✔ 已加载工作区：{os.path.basename(path)}")
 
     def import_sql_file(self) -> None:

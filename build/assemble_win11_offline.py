@@ -18,7 +18,7 @@ WHEELS_DIR = os.path.join(BUILD_CACHE, "wheels")
 DIST_DIR = os.path.join(ROOT, "dist")
 PKG_NAME = "ExcelSQL_Studio_Win11"
 PKG_DIR = os.path.join(DIST_DIR, PKG_NAME)
-ZIP_OUT = os.path.join(DIST_DIR, "ExcelSQL_Studio_v1.0.0_Win11_x64_离线免安装绿色版.zip")
+ZIP_OUT = os.path.join(DIST_DIR, "ExcelSQL_Studio_Win11_x64_Offline_Portable.zip")
 
 # Known standard Windows 10/11 OS system DLL names (C:\Windows\System32)
 WIN_SYS_DLLS = {

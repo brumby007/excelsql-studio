@@ -2,6 +2,7 @@
 Excel sources and runs (Oracle-dialect) statements."""
 from __future__ import annotations
 
+import datetime as _dt
 import os
 import re
 import shutil
@@ -13,14 +14,46 @@ import duckdb
 import pyarrow as pa
 
 from .dialect import TranspileError, install_oracle_functions, split_statements, to_duckdb
-from .loader import LoadOptions, LoadError, load_sheet, cell_to_text, EXCEL_EXT, CSV_EXT
+from .loader import CSV_EXT, EXCEL_EXT, LoadError, LoadOptions, load_sheet
 
 ROW_KINDS = {"SELECT", "EXPLAIN", "PRAGMA", "SHOW", "CALL", "RELATION", "EXECUTE"}
+RESERVED_TABLES = {"DUAL"}
+
+SQL_RESERVED_WORDS = {
+    "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC",
+    "NULLS", "FIRST", "LAST", "DISTINCT", "AS", "AND", "OR", "NOT", "IN", "EXISTS",
+    "BETWEEN", "LIKE", "IS", "NULL", "CASE", "WHEN", "THEN", "ELSE", "END",
+    "JOIN", "LEFT", "RIGHT", "FULL", "OUTER", "INNER", "CROSS", "ON", "USING",
+    "UNION", "ALL", "MINUS", "EXCEPT", "INTERSECT", "WITH", "RECURSIVE",
+    "CONNECT", "PRIOR", "START", "LEVEL", "ROWNUM", "DUAL", "FETCH", "NEXT",
+    "ROWS", "ONLY", "OFFSET", "LIMIT", "OVER", "PARTITION", "RANGE",
+    "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "MERGE", "MATCHED",
+    "CREATE", "REPLACE", "TABLE", "VIEW", "DROP", "TRUNCATE", "ALTER",
+    "ADD", "COLUMN", "RENAME", "TO", "MODIFY", "USER", "DATE", "NUMBER",
+    "DEFAULT", "PRIMARY", "KEY", "CHECK", "UNIQUE", "CONSTRAINT", "INDEX",
+}
+
+_SIMPLE_IDENT_RE = re.compile(r"^[A-Za-z_\u4e00-\u9fff][\w\u4e00-\u9fff]*$")
 
 
 def qi(name: str) -> str:
-    """Quote an identifier for DuckDB."""
+    """Always quote an identifier for DuckDB/Oracle."""
     return '"' + str(name).replace('"', '""') + '"'
+
+
+def sql_ident(name: str) -> str:
+    """Quote an identifier only when needed (reserved keyword, leading digit, or special chars)."""
+    s = str(name)
+    if not _SIMPLE_IDENT_RE.match(s) or s.upper() in SQL_RESERVED_WORDS:
+        return qi(s)
+    return s
+
+
+def _unquote_ident(tok: str) -> str:
+    t = tok.strip()
+    if t.startswith('"') and t.endswith('"') and len(t) >= 2:
+        return t[1:-1].replace('""', '"')
+    return t.split(".")[-1]
 
 
 @dataclass
@@ -33,6 +66,8 @@ class SourceInfo:
     above: list[list] = field(default_factory=list)
     file_mtime: float = 0.0
     dirty: bool = False
+    csv_encoding: str = "utf-8-sig"
+    csv_delimiter: str = ","
 
     @property
     def display_file(self) -> str:
@@ -73,6 +108,22 @@ class EngineError(Exception):
         self.line, self.col = line, col
 
 
+_RENAME_TBL_RE = re.compile(
+    r'^\s*alter\s+table\s+(?:if\s+exists\s+)?("(?:[^"]|"")+"|[^\s(]+)\s+rename\s+to\s+("(?:[^"]|"")+"|[^\s(;]+)\s*;?\s*$',
+    re.IGNORECASE,
+)
+_DROP_TBL_RE = re.compile(
+    r'^\s*drop\s+table\s+(?:if\s+exists\s+)?("(?:[^"]|"")+"|[^\s(;]+)',
+    re.IGNORECASE,
+)
+_TARGET_DUAL_RE = re.compile(
+    r'^\s*(?:create\s+(?:or\s+replace\s+)?table(?:\s+if\s+not\s+exists)?|drop\s+table(?:\s+if\s+exists)?|'
+    r'truncate\s+table|insert\s+(?:or\s+\w+\s+)?into|update|delete\s+from|merge\s+into|alter\s+table)\s+'
+    r'("(?:[^"]|"")+"|[^\s(;]+)',
+    re.IGNORECASE,
+)
+
+
 class Engine:
     def __init__(self) -> None:
         self.con = duckdb.connect(":memory:")
@@ -87,8 +138,9 @@ class Engine:
 
     # ------------------------------------------------------------------ sources
     def unique_name(self, name: str) -> str:
-        existing = {t.upper() for t in self.table_names()}
-        base, k, n = name, 1, name
+        base = (name or "T").strip() or "T"
+        existing = {t.upper() for t in self.table_names()} | RESERVED_TABLES
+        k, n = 1, base
         while n.upper() in existing:
             k += 1
             n = f"{base}_{k}"
@@ -99,52 +151,81 @@ class Engine:
         if ls.table.num_columns == 0:
             raise LoadError(f"工作表没有数据：{os.path.basename(path)} {sheet}")
         with self.lock:
-            if not replace:
-                name = self.unique_name(name)
-            arrow_tbl = ls.table  # noqa: F841  (referenced by name in SQL)
-            self.con.register("__load_tmp", ls.table)
+            clean_name = (name or "T").strip() or "T"
+            if replace:
+                if clean_name.upper() in RESERVED_TABLES:
+                    raise EngineError(f"表名 '{clean_name}' 是系统保留虚拟表，请使用其他表名（如 {clean_name}_2）。")
+                name = clean_name
+            else:
+                name = self.unique_name(clean_name)
+            self.put_arrow_table(name, ls.table)
+            info = SourceInfo(
+                name=name,
+                path=os.path.abspath(path),
+                sheet=sheet,
+                options=opts,
+                original_names=ls.original_names,
+                above=ls.header_rows_above,
+                file_mtime=os.path.getmtime(path),
+                csv_encoding=ls.csv_encoding,
+                csv_delimiter=ls.csv_delimiter,
+            )
+            self.sources[name.upper()] = info
+        return info
+
+    def put_arrow_table(self, name: str, tbl: pa.Table) -> None:
+        """Create or replace an in-memory DuckDB table from a PyArrow Table."""
+        if name.strip().upper() in RESERVED_TABLES:
+            raise EngineError(f"不能覆盖系统保留表 {name}。")
+        with self.lock:
+            self.con.register("__load_tmp", tbl)
             try:
                 self.con.execute(f"CREATE OR REPLACE TABLE {qi(name)} AS SELECT * FROM __load_tmp")
             finally:
                 self.con.unregister("__load_tmp")
-            info = SourceInfo(name=name, path=os.path.abspath(path), sheet=sheet, options=opts,
-                              original_names=ls.original_names, above=ls.header_rows_above,
-                              file_mtime=os.path.getmtime(path))
-            self.sources[name.upper()] = info
-        return info
 
     def reload_source(self, name: str) -> SourceInfo:
         src = self.sources[name.upper()]
         return self.add_source(src.path, src.sheet, src.name, src.options, replace=True)
 
     def remove_table(self, name: str) -> None:
+        if name.strip().upper() in RESERVED_TABLES:
+            raise EngineError("不能移除系统保留虚拟表 DUAL。")
         with self.lock:
             self.con.execute(f"DROP TABLE IF EXISTS {qi(name)}")
             self.sources.pop(name.upper(), None)
 
     def rename_table(self, old: str, new: str) -> None:
+        new_clean = new.strip()
+        if not new_clean:
+            raise EngineError("新表名不能为空。")
+        if old.strip().upper() in RESERVED_TABLES or new_clean.upper() in RESERVED_TABLES:
+            raise EngineError("表名 'DUAL' 是系统保留虚拟表，不能用于重命名。")
         with self.lock:
-            self.con.execute(f"ALTER TABLE {qi(old)} RENAME TO {qi(new)}")
+            self.con.execute(f"ALTER TABLE {qi(old)} RENAME TO {qi(new_clean)}")
             src = self.sources.pop(old.upper(), None)
             if src:
-                src.name = new
-                self.sources[new.upper()] = src
+                src.name = new_clean
+                self.sources[new_clean.upper()] = src
 
     def table_names(self) -> list[str]:
         with self.lock:
             rows = self.con.execute(
                 "SELECT table_name FROM duckdb_tables() WHERE schema_name='main' AND NOT temporary "
-                "AND table_name <> 'dual' ORDER BY table_name").fetchall()
+                "AND lower(table_name) <> 'dual' ORDER BY table_name"
+            ).fetchall()
         return [r[0] for r in rows]
 
     def tables(self) -> list[TableInfo]:
         with self.lock:
             trows = self.con.execute(
                 "SELECT table_name, estimated_size FROM duckdb_tables() WHERE schema_name='main' "
-                "AND NOT temporary AND lower(table_name) <> 'dual'").fetchall()
+                "AND NOT temporary AND lower(table_name) <> 'dual'"
+            ).fetchall()
             crows = self.con.execute(
                 "SELECT table_name, column_name, data_type FROM duckdb_columns() WHERE schema_name='main' "
-                "AND NOT internal ORDER BY table_name, column_index").fetchall()
+                "AND NOT internal ORDER BY table_name, column_index"
+            ).fetchall()
         cols: dict[str, list] = {}
         for t, c, ty in crows:
             cols.setdefault(t, []).append((c, ty))
@@ -180,19 +261,38 @@ class Engine:
         schema = self.schema_map() if self.mode == "oracle" else None
         return to_duckdb(sql, self.mode, schema=schema)
 
+    def execute_script(self, script: str) -> list[ExecResult]:
+        """Split and execute a multi-statement SQL script sequentially."""
+        return [self.execute(stmt) for _, _, stmt in split_statements(script)]
+
     def execute(self, sql: str, max_rows: int | None = None) -> ExecResult:
         """Execute ONE statement (Oracle dialect unless mode == 'duckdb')."""
+        parts = split_statements(sql)
+        if not parts:
+            return ExecResult(sql, "", "ok", message="空语句")
+        if len(parts) > 1:
+            raise EngineError("execute() 每次仅执行单条 SQL 语句；多条语句请先调用 split_statements() 或使用 execute_script()。")
+        single_sql = parts[0][2]
+
         try:
-            duck_sql = self.translate(sql)
+            duck_sql = self.translate(single_sql)
         except TranspileError as e:
             raise EngineError(str(e), getattr(e, "line", None), getattr(e, "col", None)) from e
+
+        # Protect reserved DUAL table against user DDL/DML
+        m_dual = _TARGET_DUAL_RE.match(duck_sql)
+        if m_dual and _unquote_ident(m_dual.group(1)).upper() in RESERVED_TABLES:
+            raise EngineError("不能修改、删除或覆盖内置系统表 DUAL。")
+        m_ren_dual = _RENAME_TBL_RE.match(duck_sql)
+        if m_ren_dual and _unquote_ident(m_ren_dual.group(2)).upper() in RESERVED_TABLES:
+            raise EngineError("不能将表重命名为系统保留名 DUAL。")
+
         t0 = time.perf_counter()
         with self.lock:
             try:
                 stmts = self.con.extract_statements(duck_sql)
                 if not stmts:
                     return ExecResult(sql, duck_sql, "ok", message="空语句")
-                res = None
                 last_st = stmts[-1]
                 for st in stmts[:-1]:
                     self.con.execute(st).fetchall()
@@ -204,8 +304,14 @@ class Engine:
                     tbl = rel.to_arrow_table()
                     if max_rows is not None and tbl.num_rows > max_rows:
                         tbl = tbl.slice(0, max_rows)
-                    return ExecResult(sql, duck_sql, "rows", table=tbl, count=tbl.num_rows,
-                                      elapsed=time.perf_counter() - t0)
+                    return ExecResult(
+                        sql,
+                        duck_sql,
+                        "rows",
+                        table=tbl,
+                        count=tbl.num_rows,
+                        elapsed=time.perf_counter() - t0,
+                    )
                 res = self.con.execute(last_st)
                 count = None
                 if res is not None and res.description and res.description[0][0] == "Count":
@@ -213,11 +319,17 @@ class Engine:
                     count = int(rows[0][0]) if rows else 0
                 elif res is not None and res.description:
                     res.fetchall()
-                self._mark_dirty(kind, duck_sql)
+                self._sync_catalog_and_dirty(kind, duck_sql)
                 msg = _kind_message(kind, count)
-                return ExecResult(sql, duck_sql, "count" if count is not None else "ok", count=count,
-                                  elapsed=time.perf_counter() - t0, message=msg,
-                                  catalog_changed=kind not in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO"))
+                return ExecResult(
+                    sql,
+                    duck_sql,
+                    "count" if count is not None else "ok",
+                    count=count,
+                    elapsed=time.perf_counter() - t0,
+                    message=msg,
+                    catalog_changed=kind not in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO"),
+                )
             except duckdb.InterruptException as e:
                 raise EngineError("查询已取消") from e
             except duckdb.Error as e:
@@ -229,15 +341,42 @@ class Engine:
         except Exception:  # noqa: BLE001
             pass
 
-    def _mark_dirty(self, kind: str, duck_sql: str) -> None:
-        if kind not in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO", "ALTER"):
+    def _sync_catalog_and_dirty(self, kind: str, duck_sql: str) -> None:
+        # 1. ALTER TABLE <old> RENAME TO <new>: migrate source binding without losing file link (M6)
+        m_ren = _RENAME_TBL_RE.match(duck_sql)
+        if m_ren:
+            old_name = _unquote_ident(m_ren.group(1))
+            new_name = _unquote_ident(m_ren.group(2))
+            src = self.sources.pop(old_name.upper(), None)
+            if src:
+                src.name = new_name
+                self.sources[new_name.upper()] = src
             return
-        m = re.search(r"^\s*(?:insert\s+(?:or\s+\w+\s+)?into|update|delete\s+from|merge\s+into|alter\s+table)\s+"
-                      r"(\"(?:[^\"]|\"\")+\"|[^\s(]+)", duck_sql, re.I)
+
+        # 2. DROP TABLE <name>: immediately clean up self.sources (L6)
+        if kind == "DROP":
+            m_drop = _DROP_TBL_RE.match(duck_sql)
+            if m_drop:
+                self.sources.pop(_unquote_ident(m_drop.group(1)).upper(), None)
+            return
+
+        # 3. DML / ALTER COLUMN / TRUNCATE: mark target source table dirty
+        if kind not in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO", "ALTER"):
+            m_trunc = re.match(r'^\s*truncate\s+(?:table\s+)?("(?:[^"]|"")+"|[^\s(;]+)', duck_sql, re.I)
+            if m_trunc:
+                src = self.sources.get(_unquote_ident(m_trunc.group(1)).upper())
+                if src:
+                    src.dirty = True
+            return
+
+        m = re.search(
+            r'^\s*(?:insert\s+(?:or\s+\w+\s+)?into|update|delete\s+from|merge\s+into|alter\s+table)\s+'
+            r'("(?:[^"]|"")+"|[^\s(]+)',
+            duck_sql,
+            re.I,
+        )
         if m:
-            name = m.group(1)
-            name = name[1:-1].replace('""', '"') if name.startswith('"') else name
-            name = name.split(".")[-1]
+            name = _unquote_ident(m.group(1))
             src = self.sources.get(name.upper())
             if src:
                 src.dirty = True
@@ -280,7 +419,14 @@ class Engine:
                 orig_map.setdefault(o.upper(), o)
         headers = [orig_map.get(col.upper(), col) for col in tbl.column_names]
         if ext in CSV_EXT:
-            write_csv(tbl, src.path, headers)
+            write_csv(
+                tbl,
+                src.path,
+                headers=headers,
+                encoding=src.csv_encoding,
+                delimiter=src.csv_delimiter,
+                above=src.above,
+            )
         else:
             write_back_excel(src.path, src.sheet, tbl, headers, src.above)
         src.file_mtime = os.path.getmtime(src.path)
@@ -290,10 +436,17 @@ class Engine:
 
 
 def backup_file(path: str) -> str:
+    """Create a collision-free timestamped backup under ExcelSQL_备份/ (never overwrites existing backups)."""
     d = os.path.join(os.path.dirname(path), "ExcelSQL_备份")
     os.makedirs(d, exist_ok=True)
     stem, ext = os.path.splitext(os.path.basename(path))
-    dst = os.path.join(d, f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}{ext}")
+    now = _dt.datetime.now()
+    ts = f"{now.strftime('%Y%m%d_%H%M%S')}_{now.microsecond // 1000:03d}"
+    dst = os.path.join(d, f"{stem}_{ts}{ext}")
+    seq = 1
+    while os.path.exists(dst):
+        seq += 1
+        dst = os.path.join(d, f"{stem}_{ts}_{seq}{ext}")
     shutil.copy2(path, dst)
     return dst
 

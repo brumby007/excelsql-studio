@@ -93,10 +93,15 @@ class ImportDialog(QDialog):
         self.chk_empty_null.toggled.connect(self._refresh_preview)
         row2.addWidget(self.chk_empty_null)
 
-        self.chk_norm = QCheckBox("规范化特殊列名（把空格/括号转为下划线，无需双引号）")
+        self.chk_norm = QCheckBox("规范化特殊列名（把空格/括号转为下划线）")
         self.chk_norm.setChecked(opts.normalize_names)
         self.chk_norm.toggled.connect(self._refresh_preview)
         row2.addWidget(self.chk_norm)
+
+        self.chk_skip_empty = QCheckBox("跳过数据区全空行")
+        self.chk_skip_empty.setChecked(opts.skip_empty_rows)
+        self.chk_skip_empty.toggled.connect(self._refresh_preview)
+        row2.addWidget(self.chk_skip_empty)
         row2.addStretch(1)
         form.addRow(row2)
         root.addWidget(opt_box)
@@ -198,6 +203,7 @@ class ImportDialog(QDialog):
             normalize_names=self.chk_norm.isChecked(),
             empty_as_null=self.chk_empty_null.isChecked(),
             trim=self.chk_trim.isChecked(),
+            skip_empty_rows=self.chk_skip_empty.isChecked(),
         )
 
     def _refresh_preview(self) -> None:
