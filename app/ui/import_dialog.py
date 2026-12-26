@@ -102,6 +102,11 @@ class ImportDialog(QDialog):
         self.chk_skip_empty.setChecked(opts.skip_empty_rows)
         self.chk_skip_empty.toggled.connect(self._refresh_preview)
         row2.addWidget(self.chk_skip_empty)
+
+        self.chk_ignore_trailing = QCheckBox("忽略表头右侧无名残留列")
+        self.chk_ignore_trailing.setChecked(opts.ignore_nameless_trailing_cols)
+        self.chk_ignore_trailing.toggled.connect(self._refresh_preview)
+        row2.addWidget(self.chk_ignore_trailing)
         row2.addStretch(1)
         form.addRow(row2)
         root.addWidget(opt_box)
@@ -204,6 +209,7 @@ class ImportDialog(QDialog):
             empty_as_null=self.chk_empty_null.isChecked(),
             trim=self.chk_trim.isChecked(),
             skip_empty_rows=self.chk_skip_empty.isChecked(),
+            ignore_nameless_trailing_cols=self.chk_ignore_trailing.isChecked(),
         )
 
     def _refresh_preview(self) -> None:

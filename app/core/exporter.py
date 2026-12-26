@@ -199,11 +199,14 @@ def write_csv(
                 progress(done, total)
 
 
+FAST_WRITEBACK_THRESHOLD = 100_000
+
+
 def save_table(
     tbl: pa.Table,
     path: str,
     sheet_name: str = "Sheet1",
-    escape_csv_formulas: bool = False,
+    escape_csv_formulas: bool = True,
     progress: ProgressFn = None,
 ) -> None:
     ext = os.path.splitext(path)[1].lower()
@@ -239,6 +242,25 @@ def _apply_style(cell, st: dict | None, override_num_fmt: str | None = None) -> 
         cell.number_format = override_num_fmt
 
 
+def _workbook_has_embedded_media(path: str) -> bool:
+    import zipfile
+    try:
+        if not zipfile.is_zipfile(path):
+            return False
+        with zipfile.ZipFile(path, "r") as zf:
+            return any(name.startswith("xl/media/") for name in zf.namelist())
+    except OSError:
+        return False
+
+
+def _pillow_available() -> bool:
+    try:
+        import PIL.Image  # noqa: F401
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def write_back_excel(
     path: str,
     sheet: str,
@@ -246,15 +268,16 @@ def write_back_excel(
     headers: list[str],
     above: list[list],
     progress: ProgressFn = None,
+    allow_fast_fallback: bool = True,
 ) -> None:
     """Write `tbl` back into `sheet` of `path`, preserving other sheets, above-header merged
-    titles/cells, column widths, and header/data row styles whenever feasible."""
+    titles/cells, column widths, embedded images, and header/data row styles whenever feasible."""
     import openpyxl
 
     keep_vba = path.lower().endswith(".xlsm")
 
-    # Fast streaming fallback only for very large tables (>100k rows)
-    if tbl.num_rows > 100_000:
+    # Fast streaming fallback only for very large single-sheet .xlsx tables (>100k rows)
+    if allow_fast_fallback and tbl.num_rows > FAST_WRITEBACK_THRESHOLD:
         from python_calamine import CalamineWorkbook
         wbc = CalamineWorkbook.from_path(path)
         try:
@@ -266,9 +289,16 @@ def write_back_excel(
                 pass
         if sheet_names == [sheet] and path.lower().endswith(".xlsx"):
             tmp = path + ".~tmp.xlsx"
-            export_xlsx(tmp, [SheetSpec(sheet, tbl, headers=headers, above=above)], progress)
+            clean_headers = [h for h in headers]
+            export_xlsx(tmp, [SheetSpec(sheet, tbl, headers=clean_headers, above=above)], progress)
             os.replace(tmp, path)
             return
+
+    if _workbook_has_embedded_media(path) and not _pillow_available():
+        raise RuntimeError(
+            "当前工作簿包含嵌入图片，原地写回并保留图片需要安装 Pillow 库（Win11 离线打包版已内置），"
+            "请先安装 pillow 或使用“另存为”导出数据。"
+        )
 
     wb = openpyxl.load_workbook(path, keep_vba=keep_vba)
     ws = wb[sheet]
@@ -306,11 +336,15 @@ def write_back_excel(
             for c_idx, val in enumerate(row_vals, start=1):
                 ws.cell(row=r_idx, column=c_idx, value=_py(val))
 
-    # Write header row (preserving original header font/fill/border/alignment)
+    # Write header row (preserving original header font/fill/border/alignment; keep originally-empty headers blank)
     for c_idx, h_text in enumerate(headers, start=1):
         cell = ws.cell(row=hr, column=c_idx)
-        cell.value = h_text
-        st = hdr_style_by_name.get(str(h_text).strip().upper()) or hdr_style_by_col.get(c_idx) or fallback_hdr_style
+        cell.value = h_text if h_text != "" else None
+        st = (
+            (hdr_style_by_name.get(str(h_text).strip().upper()) if h_text else None)
+            or hdr_style_by_col.get(c_idx)
+            or fallback_hdr_style
+        )
         _apply_style(cell, st)
     for extra_c in range(new_ncols + 1, old_max_col + 1):
         c = ws.cell(row=hr, column=extra_c)

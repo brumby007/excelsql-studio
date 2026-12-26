@@ -3,6 +3,7 @@
 from PyInstaller.utils.hooks import collect_submodules
 
 sqlglot_mods = collect_submodules("sqlglot")
+pil_mods = collect_submodules("PIL")
 
 a = Analysis(
     ["../main.py"],
@@ -12,7 +13,7 @@ a = Analysis(
         ("../assets", "assets"),
         ("../docs", "docs"),
     ],
-    hiddenimports=sqlglot_mods + [
+    hiddenimports=sqlglot_mods + pil_mods + [
         "duckdb",
         "python_calamine",
         "pyarrow",
@@ -21,6 +22,7 @@ a = Analysis(
         "xlsxwriter",
         "openpyxl",
         "et_xmlfile",
+        "PIL",
     ],
     hookspath=[],
     hooksconfig={},

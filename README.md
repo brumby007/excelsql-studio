@@ -16,11 +16,15 @@
    - 左右两侧既可直接选表，也可输入自定义汇总 SQL（如 `A+B+C 某列相加` 或 `A表 GROUP BY 汇总`）与目标表比对；
    - 自动分成 **「值不一致（标红并计算差值） / 仅左表有 / 仅右表有 / 完全一致」**，支持数值容差、`NULL` 按 `0` 比对，一键导出多页彩色标注 Excel 比对报告。
 4. **安全的增删改 + 双保存方式**：
-   - 支持 `INSERT`、`UPDATE`、`DELETE`、`MERGE INTO`、`CREATE TABLE ... AS SELECT`；
-   - 所有修改默认仅作用于**内存副本**（表名显示 `*`），绝不静默篡改原文件；
-   - 保存时同时提供 **「另存为新 Excel / CSV 文件」** 和 **「写回原文件」**（写回前自动生成毫秒级不重名备份；完整保留工作簿其他 Sheet、表头上方合并标题区与列宽/表头样式，CSV 写回自动沿用原文件编码、分隔符与前导说明行；目标数据区以计算后的纯数据值写回）。
+   - 支持 `INSERT`、`UPDATE`、`DELETE`、`MERGE INTO`、`TRUNCATE TABLE`、`CREATE [OR REPLACE] TABLE ... AS SELECT`、`CREATE VIEW`；
+   - 所有修改默认仅作用于**内存副本**（表名显示 `*`，工作区 `.esql` 支持一并持久化中间表、视图定义与未写回快照），绝不静默篡改原文件；
+   - 保存时同时提供 **「另存为新 Excel / CSV 文件」**（CSV 导出/另存为默认开启 `= + - @` 防公式注入转义，可在界面随时开关）和 **「写回原文件」**：
+     - 写回前自动生成毫秒级不重名备份；
+     - 10 万行及以内（以及所有多 Sheet / `.xlsm` 工作簿）采用 `openpyxl` + `Pillow` 原地写回，完整保留工作簿其他 Sheet、表头上方合并标题区、列宽、表头样式、批注、图表及嵌入图片；目标数据区按计算后的纯数据值重写（数据区内原有的合并单元格会取消合并，数据行样式按首行数据样式统一应用）；
+     - 单 Sheet `.xlsx` 且超过 10 万行时，写回前会弹出明确提示并启用常量内存高速流式写回（保留表头上方文字与全部数据，样式重置为标准表格格式）；
+     - CSV 写回自动沿用原文件编码、分隔符与前导说明行。
 5. **百万行级性能**：
-   - `python-calamine`（Rust）高速读取 Excel + Parquet 本地指纹缓存（未改动文件二次秒开）；
+   - `python-calamine`（Rust）高速读取 Excel（自动忽略表头右侧无名残留列与数据区全空行）+ Parquet 本地指纹缓存（未改动文件二次秒开）；
    - `DuckDB` 多线程列式向量化引擎 + `PyArrow` 零拷贝虚拟滚动表格模型。
 
 ---
@@ -36,7 +40,7 @@ excelsql/
 │   │   ├── loader.py            # calamine + CSV 读取、精确 DECIMAL 推断、Parquet 缓存
 │   │   ├── compare.py           # FULL OUTER JOIN 可视化比对引擎
 │   │   ├── exporter.py          # 常量内存高速导出、差异标色与多 Sheet 原位写回
-│   │   ├── workspace.py         # .esql 工作区文件（支持相对路径便携移动）
+│   │   ├── workspace.py         # .esql 工作区文件（支持相对路径便携移动、中间表与视图持久化）
 │   │   └── dialect/
 │   │       ├── transpiler.py    # Oracle → DuckDB AST 语法转换器
 │   │       └── oracle_funcs.py  # Oracle 兼容宏函数库与格式掩码转换
@@ -53,10 +57,12 @@ excelsql/
 ├── build/
 │   ├── assemble_win11_offline.py# Win11 离线绿色免安装版打包与 PE DLL 依赖校验脚本
 │   ├── launcher_win32.c         # 原生 Win32 Unicode 无黑框启动器源码
-│   └── pyinstaller_win11.spec   # 可选的 PyInstaller 打包配置
+│   └── pyinstaller_win11.spec   # Win11 离线绿色版 PyInstaller 打包配置（内置 openpyxl + Pillow）
 └── tests/
     ├── test_dialect.py          # Oracle 语法与函数单元测试
-    └── test_engine_and_ui.py    # Excel 读写、写回备份、比对、10万行性能与无头 UI 集成测试
+    ├── test_engine_and_ui.py    # Excel 读写、写回备份、比对、10万行性能与无头 UI 集成测试
+    ├── test_qa_regressions.py   # 第一轮独立测试报告回归用例套件
+    └── test_qa_round2.py        # 第二轮复测报告（R1-R9 / L4）回归用例套件
 ```
 
 ---

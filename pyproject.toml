@@ -1,6 +1,6 @@
 [project]
 name = "excelsql-studio"
-version = "1.0.1"
+version = "1.0.2"
 description = "离线 Excel 多表 SQL 比对与增删改桌面工具（Oracle SQL 兼容，Win11 适配）"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"
@@ -12,6 +12,7 @@ dependencies = [
     "PySide6>=6.6",
     "xlsxwriter>=3.1",
     "openpyxl>=3.1",
+    "pillow>=10.0",
 ]
 
 [tool.pytest.ini_options]

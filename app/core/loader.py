@@ -38,11 +38,13 @@ class LoadOptions:
     empty_as_null: bool = True     # Oracle semantics: '' is NULL
     trim: bool = True              # trim leading/trailing blanks of text cells
     skip_empty_rows: bool = True   # skip completely blank rows inside data area
+    ignore_nameless_trailing_cols: bool = True  # ignore stray cells to the right of the last named header
 
     def key(self) -> str:
         return (
             f"{self.header_row}|{self.type_mode}|{self.normalize_names}|"
-            f"{self.empty_as_null}|{self.trim}|{self.skip_empty_rows}"
+            f"{self.empty_as_null}|{self.trim}|{self.skip_empty_rows}|"
+            f"{self.ignore_nameless_trailing_cols}"
         )
 
     @classmethod
@@ -162,13 +164,17 @@ def build_column(values: list, opts: LoadOptions) -> pa.Array:
     if kinds <= {float, int}:
         arr = pa.array(values, pa.float64())
         valid = pc.drop_null(arr)
+        max_abs = pc.max(pc.abs(valid)).as_py() if len(valid) else 0.0
         integral = pc.all(pc.equal(pc.floor(valid), valid)).as_py() in (True, None)
-        if integral and (len(valid) == 0 or pc.max(pc.abs(valid)).as_py() < 9.0e15):
+        if integral and (max_abs is None or max_abs < 9.0e15):
             return pc.cast(arr, pa.int64())
         s = _decimal_scale(valid)
-        s = 10 if s is None else max(s, 6)
-        # exact decimal (like Oracle NUMBER) - avoids 0.1+0.2 != 0.3 surprises while allowing cent/rate updates
-        return pc.cast(pc.round(arr, s), pa.decimal128(38, s), safe=False)
+        if s is not None and (max_abs is None or max_abs < 1.0e27):
+            s = max(s, 6)
+            # exact decimal (like Oracle NUMBER) - avoids 0.1+0.2 != 0.3 surprises while allowing cent/rate updates
+            return pc.cast(pc.round(arr, s), pa.decimal128(38, s), safe=False)
+        # >10 decimal places (or scientific magnitudes): keep full IEEE-754 float64 precision without 10-digit rounding
+        return arr
 
     if kinds <= {_dt.date, _dt.datetime}:
         if _dt.datetime in kinds:
@@ -189,13 +195,23 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
         return LoadedSheet(pa.table({}), [], above)
     header = list(rows[hr])
     data = rows[hr + 1:]
-    width = max([len(header)] + [len(r) for r in data]) if data else len(header)
-    if any(len(r) != width for r in data):
-        data = [list(r) + [None] * (width - len(r)) for r in data]
+
+    def _is_blank(v) -> bool:
+        return v is None or (isinstance(v, str) and (v.strip() == "" if opts.trim else v == ""))
+
+    named_positions = [i for i, v in enumerate(header) if cell_to_text(v).strip() != ""]
+    if opts.ignore_nameless_trailing_cols and named_positions:
+        width = named_positions[-1] + 1
+        header = header[:width]
+        data = [list(r[:width]) + [None] * max(0, width - len(r)) for r in data]
+    else:
+        width = max([len(header)] + [len(r) for r in data]) if data else len(header)
+        if any(len(r) != width for r in data):
+            data = [list(r) + [None] * (width - len(r)) for r in data]
 
     # drop trailing (and optionally interior) completely-empty rows
     def _empty(r):
-        return all((v is None or (isinstance(v, str) and (v.strip() == "" if opts.trim else v == ""))) for v in r)
+        return all(_is_blank(v) for v in r)
 
     if opts.skip_empty_rows:
         data = [r for r in data if not _empty(r)]
@@ -207,8 +223,8 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
 
     # drop trailing columns that have no header and no data
     cols = list(zip(*data)) if data else [() for _ in range(width)]
-    while width and (width > len(header) or header[width - 1] in (None, "")):
-        if width - 1 < len(cols) and any(v not in (None, "") for v in cols[width - 1]):
+    while width and (width > len(header) or cell_to_text(header[width - 1]).strip() == ""):
+        if width - 1 < len(cols) and any(not _is_blank(v) for v in cols[width - 1]):
             break
         width -= 1
     header = (header + [""] * width)[:width]
@@ -332,7 +348,7 @@ def cache_dir() -> str:
 
 def _cache_key(path: str, sheet: str, opts: LoadOptions) -> str:
     st = os.stat(path)
-    raw = f"v4|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
+    raw = f"v5|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 

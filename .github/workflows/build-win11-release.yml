@@ -26,7 +26,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install duckdb sqlglot python-calamine pyarrow PySide6 xlsxwriter openpyxl pytest pyinstaller
+          pip install duckdb sqlglot python-calamine pyarrow PySide6 xlsxwriter openpyxl pillow pytest pyinstaller
 
       - name: Generate application icons & run full test suite on Windows
         env:

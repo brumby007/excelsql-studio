@@ -28,7 +28,7 @@ ExcelSQL Studio 默认启用 **Oracle 兼容模式**，你平时在 PL/SQL Devel
 | `ROWNUM` 限制与编号 | `SELECT * FROM 订单 WHERE ROWNUM <= 100;` / `SELECT ROWNUM rn, t.* FROM 订单 t;` |
 | `FETCH FIRST` 分页 | `SELECT * FROM 订单 ORDER BY 金额 DESC FETCH FIRST 20 ROWS ONLY;` |
 | `CONNECT BY LEVEL` 造数 | `SELECT LEVEL AS 序号 FROM DUAL CONNECT BY LEVEL <= 12;` |
-| `CONNECT BY PRIOR` 树形层级 | `SELECT 编号, 上级编号, 名称, LEVEL FROM 部门 START WITH 上级编号 IS NULL CONNECT BY PRIOR 编号 = 上级编号;` |
+| `CONNECT BY PRIOR` 树形层级 | `SELECT d.编号, d.上级编号, d.名称, LEVEL FROM 部门 d START WITH d.上级编号 IS NULL CONNECT BY NOCYCLE PRIOR d.编号 = d.上级编号;` |
 | 行列转换 | `PIVOT (SUM(金额) FOR 季度 IN ('Q1' AS 一季度, 'Q2' AS 二季度))` / `UNPIVOT (...)` |
 
 ---
@@ -77,15 +77,15 @@ ExcelSQL Studio 默认启用 **Oracle 兼容模式**，你平时在 PL/SQL Devel
 | `BITAND(a, b)` / `WIDTH_BUCKET(x, min, max, n)` | 按位与 / 等宽分桶 |
 | `GREATEST(a, b, ...)` / `LEAST(a, b, ...)` | 任一参数为 `NULL` 时按 Oracle 规则返回 `NULL` |
 | `SYSDATE` / `SYSTIMESTAMP` | 当前本地时间 / 带时区时间戳 |
-| `TO_CHAR(日期, 格式)` | 支持 `YYYY`、`MM`、`DD`、`HH24`、`HH12`、`MI`、`SS`、`MON`、`DAY`、`DY`、`DDD`、`IW` 等 |
+| `TO_CHAR(日期, 格式)` | 支持 `YYYY`、`Q`、`MM`、`DD`、`HH24`、`HH12`、`MI`、`SS`、`MON`、`DAY`、`DY`、`DDD`、`IW` 及 `"年"/"月"` 中文引号字面量 |
 | `TO_CHAR(数值, 格式)` | 支持 `'FM999,999,990.00'`、`'0000'`、`'999990.00'` 等数字格式掩码 |
 | `TO_DATE(字符串[, 格式])` / `TO_TIMESTAMP(...)` | 字符串转日期/时间（单参数自动识别常见日期格式） |
-| `TO_NUMBER(字符串)` | 自动去除千分位逗号 `,` 和货币符号 `¥/$` 转为数值 |
+| `TO_NUMBER(字符串[, 格式])` | 自动去除千分位逗号 `,` 和货币符号 `¥/$` 转为 38 位精确数值，支持 `'999,990.00'` 等掩码 |
 | `ADD_MONTHS(d, n)` | 月末对齐（如 1 月 31 日 + 1 月 = 2 月最后一天） |
 | `MONTHS_BETWEEN(d1, d2)` | 相差月数（同日或同为月末返回精确整数，否则按 31 天折算小数） |
 | `LAST_DAY(d)` / `NEXT_DAY(d, '星期一'/'MON')` | 当月最后一天 / 下一个指定星期几（支持中英文星期名） |
 | `TRUNC(日期[, 'YYYY'\|'Q'\|'MM'\|'IW'\|'DD'\|'HH24'\|'MI'])` | 日期截断 |
-| `ROUND(日期[, 'YYYY'\|'MM'\|'DD'\|'HH24'\|'MI'])` | 日期四舍五入 |
+| `ROUND(日期[, 'YYYY'\|'Q'\|'MM'\|'DD'\|'HH24'\|'MI'])` | 日期四舍五入 |
 | `日期 + 天数` / `日期 - 天数` / `日期1 - 日期2` | 支持加减天数（含小数如 `+ 1/24` 加 1 小时）及两日期相减得相差天数 |
 
 ---
@@ -99,19 +99,22 @@ ExcelSQL Studio 默认启用 **Oracle 兼容模式**，你平时在 PL/SQL Devel
 
 ## 7. 增删改与建表语句（DML / DDL）
 
-> 所有增删改默认只修改软件**内存中的表副本**，不会偷偷改动你的原 Excel 文件；表名旁会出现 `*` 标记，你可以随时右键选择 **「另存为新 Excel」**、**「写回原文件（自动备份）」** 或 **「撤销修改（重新加载）」**。
+> 所有增删改默认只修改软件**内存中的表副本**，不会偷偷改动你的原 Excel 文件；表名旁会出现 `*` 标记，你可以随时右键选择 **「另存为新 Excel / CSV」**、**「写回原文件（自动备份）」** 或 **「撤销修改（重新加载）」**。
 
 - `INSERT INTO 表A (列1, 列2) VALUES (...);` / `INSERT INTO 表A SELECT ...;`
 - `UPDATE 表A SET 金额 = 金额 * 1.1 WHERE ...;`
 - `DELETE FROM 表A WHERE ...;`
 - `MERGE INTO 目标表 t USING 源表 s ON (t.单号 = s.单号) WHEN MATCHED THEN UPDATE SET ... WHEN NOT MATCHED THEN INSERT ...;`
-- `CREATE TABLE 差异结果 AS SELECT ...;`（生成的中间表会直接出现在左侧列表，可继续参与 SQL 查询或一键导出）
-- `TRUNCATE TABLE` / `DROP TABLE` / `ALTER TABLE ... ADD / RENAME / DROP / MODIFY`
+- `CREATE [OR REPLACE] TABLE 差异结果 AS SELECT ...;` / `CREATE VIEW 视图名 AS SELECT ...;`（中间表与视图均随 `.esql` 工作区一并保存）
+- `TRUNCATE TABLE` / `DROP TABLE` / `DROP VIEW` / `ALTER TABLE ... ADD / RENAME / DROP / MODIFY`
 
 ---
 
-## 8. 已知差异与注意事项
+## 8. 已知差异与写回说明
 
 1. **不支持 PL/SQL 存储过程块**（`DECLARE ... BEGIN ... END;`、游标循环、`DBMS_OUTPUT`），本工具面向纯 SQL 查询与数据处理。
 2. **DBLink (`@dblink`) 与序列 (`seq.NEXTVAL`)**：无需使用，直接把多个 Excel 导入到左侧即可跨表关联。
-3. **DuckDB 原生模式**：工具栏可一键切换到 **DuckDB 原生模式**，直接使用 `SELECT * EXCLUDE(列)`、`GROUP BY ALL`、`QUALIFY` 等增强语法。
+3. **写回原文件样式规则**：
+   - 10 万行及以内（以及多 Sheet / `.xlsm` 工作簿）采用原地写回：其他 Sheet、表头上方合并标题、列宽、表头样式、图表、批注与嵌入图片均完整保留；数据区按纯数据重写（数据区内原有的合并单元格会取消合并，数据行样式按首行样式统一应用）。
+   - 单 Sheet `.xlsx` 超过 10 万行时，界面确认框会提示启用常量内存高速流式写回（保留表头上方文字与全部数据，单元格样式重置为标准表格格式）。
+4. **DuckDB 原生模式**：工具栏可一键切换到 **DuckDB 原生模式**，直接使用 `SELECT * EXCLUDE(列)`、`GROUP BY ALL`、`QUALIFY` 等增强语法。

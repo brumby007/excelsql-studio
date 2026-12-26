@@ -10,6 +10,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QAction, QBrush, QFont, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -51,7 +52,7 @@ def format_cell(v) -> str:
     if isinstance(v, float):
         if v.is_integer() and abs(v) < 1e16:
             return f"{int(v)}"
-        return f"{v:.10g}"
+        return f"{v:.15g}"
     if isinstance(v, decimal.Decimal):
         s = format(v, "f")
         return s.rstrip("0").rstrip(".") if "." in s else s
@@ -249,7 +250,12 @@ class ResultGridWidget(QWidget):
         btn_save_tbl.clicked.connect(self.save_as_derived_table)
         bar.addWidget(btn_save_tbl)
 
-        btn_xlsx = QPushButton("导出 Excel…")
+        self.chk_csv_safe = QCheckBox("CSV防公式")
+        self.chk_csv_safe.setChecked(True)
+        self.chk_csv_safe.setToolTip("导出 CSV 时自动为 =、+、-、@ 开头的非数字文本加单引号前缀，防止 Excel 打开时误执行公式")
+        bar.addWidget(self.chk_csv_safe)
+
+        btn_xlsx = QPushButton("导出 Excel / CSV…")
         btn_xlsx.clicked.connect(self.export_to_file)
         bar.addWidget(btn_xlsx)
 
@@ -531,7 +537,11 @@ class ResultGridWidget(QWidget):
                     ],
                 )
             else:
-                save_table(self.model.visible_table(), path)
+                save_table(
+                    self.model.visible_table(),
+                    path,
+                    escape_csv_formulas=self.chk_csv_safe.isChecked(),
+                )
             QMessageBox.information(self, "导出成功", f"已导出 {self.model.rowCount():,} 行到：\n{path}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "导出失败", str(exc))

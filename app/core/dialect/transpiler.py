@@ -479,13 +479,30 @@ def _rewrite_connect_by(select: exp.Select) -> exp.Expression:
                     c.set("this", exp.Identifier(this="LEVEL", quoted=True))
             return select
 
-    # Case 2: Single-table START WITH ... CONNECT BY [NOCYCLE] PRIOR parent_col = child_col
+    # Case 2: Single-table START WITH ... CONNECT BY [NOCYCLE] PRIOR parent_expr = child_expr
     if isinstance(from_.this, exp.Table) and any(isinstance(p, exp.Prior) for p in connect.find_all(exp.Prior)):
-        tbl_name = from_.this.sql("duckdb")
-        alias = from_.this.alias
+        orig_tbl = from_.this
+        alias_node = orig_tbl.args.get("alias")
+        alias = orig_tbl.alias
+        bare_tbl = orig_tbl.copy()
+        bare_tbl.set("alias", None)
+        tbl_name = bare_tbl.sql("duckdb")
         nocycle = bool(connect.args.get("nocycle"))
 
-        prior_cols = [p.this for p in connect.find_all(exp.Prior) if isinstance(p.this, exp.Column)]
+        self_names = {orig_tbl.name.upper()}
+        if alias:
+            self_names.add(alias.upper())
+
+        seen_pcols: set[str] = set()
+        prior_cols: list[exp.Column] = []
+        for p in connect.find_all(exp.Prior):
+            for c in p.find_all(exp.Column):
+                if not _is_level_col(c) and (not c.table or c.table.upper() in self_names):
+                    cu = c.name.upper()
+                    if cu not in seen_pcols:
+                        seen_pcols.add(cu)
+                        prior_cols.append(c)
+
         if prior_cols:
             base_key = " || '\x1f' || ".join(
                 f"COALESCE(CAST(__t.{c.this.sql('duckdb')} AS VARCHAR), '\x00')" for c in prior_cols
@@ -497,20 +514,25 @@ def _rewrite_connect_by(select: exp.Select) -> exp.Expression:
             base_key = "CAST(1 AS VARCHAR)"
             child_key = "CAST(2 AS VARCHAR)"
 
-        def qualify_start(node: exp.Expression) -> exp.Expression:
-            if isinstance(node, exp.Column) and not node.table:
-                return exp.Column(this=node.this, table=exp.Identifier(this="__t"))
-            return node
+        def qualify_for(expr: exp.Expression, target_alias: str) -> exp.Expression:
+            def _q(node: exp.Expression) -> exp.Expression:
+                if _is_level_col(node):
+                    lvl_sql = "CAST(1 AS BIGINT)" if target_alias == "__t" else '(__p."LEVEL" + 1)'
+                    return sqlglot.parse_one(lvl_sql, read="duckdb")
+                if isinstance(node, exp.Column) and (not node.table or node.table.upper() in self_names):
+                    return exp.Column(this=node.this.copy(), table=exp.Identifier(this=target_alias))
+                return node
 
-        def rewrite_prior(node: exp.Expression) -> exp.Expression:
-            if isinstance(node, exp.Prior) and isinstance(node.this, exp.Column):
-                return exp.Column(this=node.this.this, table=exp.Identifier(this="__p"))
-            if isinstance(node, exp.Column) and not node.table and not isinstance(node.parent, exp.Prior):
-                return exp.Column(this=node.this, table=exp.Identifier(this="__c"))
-            return node
+            return expr.copy().transform(_q)
 
-        base_where = start_expr.copy().transform(qualify_start).sql("duckdb") if start_expr else "TRUE"
-        join_cond = conn_expr.copy().transform(rewrite_prior).sql("duckdb")
+        def rewrite_connect_cond(expr: exp.Expression) -> exp.Expression:
+            cloned = expr.copy()
+            for p in list(cloned.find_all(exp.Prior)):
+                p.replace(qualify_for(p.this, "__p"))
+            return qualify_for(cloned, "__c")
+
+        base_where = qualify_for(start_expr, "__t").sql("duckdb") if start_expr else "TRUE"
+        join_cond = rewrite_connect_cond(conn_expr).sql("duckdb")
 
         if nocycle:
             level_expr = (
@@ -550,8 +572,10 @@ def _rewrite_connect_by(select: exp.Select) -> exp.Expression:
         else:
             select.set("with_", cte_parsed.args["with_"])
         new_tbl = exp.Table(this=exp.Identifier(this="__ora_hier"))
-        if alias:
-            new_tbl.set("alias", exp.TableAlias(this=exp.Identifier(this=alias)))
+        if alias_node is not None:
+            new_tbl.set("alias", alias_node.copy())
+        else:
+            new_tbl.set("alias", exp.TableAlias(this=orig_tbl.this.copy()))
         from_.set("this", new_tbl)
         for c in select.find_all(exp.Column):
             if _is_level_col(c):

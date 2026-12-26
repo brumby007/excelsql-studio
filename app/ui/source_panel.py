@@ -21,8 +21,8 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.engine import Engine, EngineError, TableInfo, qi, sql_ident
-from ..core.exporter import save_table
-from ..core.loader import SUPPORTED_EXT
+from ..core.exporter import FAST_WRITEBACK_THRESHOLD, save_table
+from ..core.loader import SUPPORTED_EXT, list_sheets
 from .import_dialog import ImportDialog
 
 
@@ -81,7 +81,7 @@ class DropTreeWidget(QTreeWidget):
 
 
 class SourcePanel(QWidget):
-    """Data source browser showing loaded Excel sheets and derived SQL tables."""
+    """Data source browser showing loaded Excel sheets, derived SQL tables, and SQL views."""
 
     addFilesRequested = Signal()
     filesDropped = Signal(list)
@@ -93,6 +93,8 @@ class SourcePanel(QWidget):
     def __init__(self, engine: Engine, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.engine = engine
+        self.escape_csv_formulas: bool = True
+        self.escape_csv_on_write_back: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 4, 6)
@@ -146,6 +148,7 @@ class SourcePanel(QWidget):
 
         self.tree.clear()
         tables = self.engine.tables()
+        views = self.engine.views()
         src_tables = [t for t in tables if t.kind == "source"]
         der_tables = [t for t in tables if t.kind != "source"]
 
@@ -166,19 +169,30 @@ class SourcePanel(QWidget):
             for ti in der_tables:
                 self._add_table_node(grp_der, ti, ti.name in expanded)
 
-        if not tables:
+        if views:
+            grp_view = QTreeWidgetItem(self.tree, [f"视图 ({len(views)})", ""])
+            grp_view.setFont(0, bold)
+            grp_view.setExpanded(True)
+            for vi in views:
+                self._add_table_node(grp_view, vi, vi.name in expanded)
+
+        if not tables and not views:
             empty = QTreeWidgetItem(self.tree, ["尚未添加 Excel 文件", "点击上方按钮或拖入文件"])
             empty.setDisabled(True)
 
         self._apply_search(self.search_edit.text())
 
     def _add_table_node(self, parent_item: QTreeWidgetItem, ti: TableInfo, expand: bool) -> None:
-        try:
-            nrows = self.engine.row_count(ti.name)
-        except Exception:  # noqa: BLE001
-            nrows = ti.rows
+        if ti.kind == "view":
+            nrows = 0
+            sub_info = "SQL 视图"
+        else:
+            try:
+                nrows = self.engine.row_count(ti.name)
+            except Exception:  # noqa: BLE001
+                nrows = ti.rows
+            sub_info = f"{nrows:,} 行"
         mark = ""
-        sub_info = f"{nrows:,} 行"
         if ti.source:
             if ti.source.dirty:
                 mark += " *"
@@ -186,7 +200,7 @@ class SourcePanel(QWidget):
                 mark += " ⟳"
             sub_info = f"{nrows:,} 行 · {ti.source.display_file}"
 
-        icon = "📄 " if ti.source else "🗂 "
+        icon = "📄 " if ti.source else ("👁 " if ti.kind == "view" else "🗂 ")
         node = QTreeWidgetItem(parent_item, [f"{icon}{ti.name}{mark}", sub_info])
         node.setData(0, Qt.UserRole, "table")
         node.setData(0, Qt.UserRole + 1, ti.name)
@@ -252,7 +266,7 @@ class SourcePanel(QWidget):
             self.insertSqlRequested.emit(sql_ident(cname))
 
     def _find_table_info(self, tname: str) -> TableInfo | None:
-        for ti in self.engine.tables():
+        for ti in self.engine.tables() + self.engine.views():
             if ti.name.upper() == tname.upper():
                 return ti
         return None
@@ -292,7 +306,7 @@ class SourcePanel(QWidget):
 
         qt = sql_ident(tname)
         menu = QMenu(self)
-        menu.addAction("预览前 200 行（双击表名）", lambda: self.previewTableRequested.emit(tname))
+        menu.addAction("预览前 200 行（双击名称）", lambda: self.previewTableRequested.emit(tname))
         cols_str = ", ".join(sql_ident(c) for c, _ in ti.columns) or "*"
         menu.addAction(
             "生成 SELECT 查询语句",
@@ -321,15 +335,18 @@ class SourcePanel(QWidget):
             menu.addAction("⚙️ 修改读取选项（如切换为纯文本模式）…", lambda: self.reconfigure_source(tname))
 
         menu.addSeparator()
-        menu.addAction("✏️ 重命名表（如改为 A、B）…", lambda: self.rename_table_dialog(tname))
-        menu.addAction("🗑 移除该表", lambda: self.remove_table_dialog(tname))
+        if ti.kind == "view":
+            menu.addAction("🗑 删除该视图", lambda: self.remove_view_dialog(tname))
+        else:
+            menu.addAction("✏️ 重命名表（如改为 A、B）…", lambda: self.rename_table_dialog(tname))
+            menu.addAction("🗑 移除该表", lambda: self.remove_table_dialog(tname))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
 
     # ---------------------------------------------------------------- table operations
     def save_table_as_new_file(self, tname: str) -> None:
         path, filt = QFileDialog.getSaveFileName(
             self,
-            f"将表「{tname}」另存为新文件",
+            f"将「{tname}」另存为新文件",
             f"{tname}.xlsx",
             "Excel 工作簿 (*.xlsx);;CSV 逗号分隔文件 (*.csv)",
         )
@@ -339,8 +356,8 @@ class SourcePanel(QWidget):
             path += ".csv" if "csv" in filt.lower() else ".xlsx"
         try:
             tbl = self.engine.query_arrow(f"SELECT * FROM {qi(tname)}")
-            save_table(tbl, path, sheet_name=tname[:31])
-            QMessageBox.information(self, "另存为成功", f"已将表「{tname}」（共 {tbl.num_rows:,} 行）保存至：\n{path}")
+            save_table(tbl, path, sheet_name=tname[:31], escape_csv_formulas=self.escape_csv_formulas)
+            QMessageBox.information(self, "另存为成功", f"已将「{tname}」（共 {tbl.num_rows:,} 行）保存至：\n{path}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "保存失败", str(exc))
 
@@ -348,18 +365,47 @@ class SourcePanel(QWidget):
         src = self.engine.sources.get(tname.upper())
         if not src:
             return
+        try:
+            nrows = self.engine.row_count(tname)
+        except Exception:  # noqa: BLE001
+            nrows = 0
+        ext = os.path.splitext(src.path)[1].lower()
+        detail_note = (
+            "\n\n说明：其他工作表、表头上方标题合并区、列宽及嵌入图片将保留；"
+            "目标数据区中的单元格将以计算后的纯数据值写回（数据区内合并单元格与隔行样式会按首行样式统一整理）。"
+        )
+        if ext in (".xlsx", ".xlsm") and nrows > FAST_WRITEBACK_THRESHOLD:
+            single_xlsx = False
+            if ext == ".xlsx":
+                try:
+                    single_xlsx = list_sheets(src.path) == [src.sheet]
+                except Exception:  # noqa: BLE001
+                    single_xlsx = False
+            if single_xlsx:
+                detail_note = (
+                    f"\n\n⚠️ 大表高速写回提示：当前表共 {nrows:,} 行（超过 {FAST_WRITEBACK_THRESHOLD:,} 行阈值），"
+                    "单工作表 .xlsx 将启用常量内存高速重写模式——表头上方文字与全部数据值完整保留，"
+                    "但原表头合并区、列宽、单元格样式及嵌入对象将重置为标准表格格式！"
+                )
+            else:
+                detail_note += (
+                    f"\n\n提示：当前表共 {nrows:,} 行且为多工作表/宏工作簿，为完整保留其他工作表与样式将执行原地写回，可能需要数十秒，请耐心等待。"
+                )
+
         ans = QMessageBox.question(
             self,
             "确认写回原文件",
-            f"即将把内存中表「{tname}」的当前数据写回原文件：\n{src.path}"
+            f"即将把内存中表「{tname}」（{nrows:,} 行）的当前数据写回原文件：\n{src.path}"
             + (f"\n工作表：{src.sheet}" if src.sheet else "")
-            + "\n\n说明：其他工作表、表头上方标题合并区与列宽样式将保留；目标数据区中的单元格将以计算后的纯数据值写回。"
+            + detail_note
             + "\n写回前会自动在同目录的「ExcelSQL_备份」文件夹下生成不重名的原文件备份。\n确定继续吗？",
         )
         if ans != QMessageBox.Yes:
             return
         try:
-            backup_path = self.engine.write_back(tname)
+            backup_path = self.engine.write_back(
+                tname, escape_csv_formulas=self.escape_csv_on_write_back
+            )
             self.refresh()
             QMessageBox.information(
                 self,
@@ -427,5 +473,12 @@ class SourcePanel(QWidget):
         if QMessageBox.question(self, "移除表", msg) != QMessageBox.Yes:
             return
         self.engine.remove_table(tname)
+        self.refresh()
+        self.catalogChanged.emit()
+
+    def remove_view_dialog(self, vname: str) -> None:
+        if QMessageBox.question(self, "删除视图", f"确定删除视图「{vname}」吗？") != QMessageBox.Yes:
+            return
+        self.engine.remove_view(vname)
         self.refresh()
         self.catalogChanged.emit()

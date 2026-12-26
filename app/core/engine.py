@@ -63,6 +63,7 @@ class SourceInfo:
     sheet: str
     options: LoadOptions
     original_names: list[str] = field(default_factory=list)
+    col_orig_map: dict[str, str] = field(default_factory=dict)
     above: list[list] = field(default_factory=list)
     file_mtime: float = 0.0
     dirty: bool = False
@@ -116,9 +117,18 @@ _DROP_TBL_RE = re.compile(
     r'^\s*drop\s+table\s+(?:if\s+exists\s+)?("(?:[^"]|"")+"|[^\s(;]+)',
     re.IGNORECASE,
 )
+_CREATE_TBL_RE = re.compile(
+    r'^\s*create\s+(?:or\s+replace\s+)?table\s+(?:if\s+not\s+exists\s+)?("(?:[^"]|"")+"|[^\s(;]+)',
+    re.IGNORECASE,
+)
+_TRUNCATE_TBL_RE = re.compile(
+    r'^\s*truncate(?:\s+table)?\s+("(?:[^"]|"")+"|[^\s(;]+)',
+    re.IGNORECASE,
+)
 _TARGET_DUAL_RE = re.compile(
-    r'^\s*(?:create\s+(?:or\s+replace\s+)?table(?:\s+if\s+not\s+exists)?|drop\s+table(?:\s+if\s+exists)?|'
-    r'truncate\s+table|insert\s+(?:or\s+\w+\s+)?into|update|delete\s+from|merge\s+into|alter\s+table)\s+'
+    r'^\s*(?:create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:table|view)(?:\s+if\s+not\s+exists)?|'
+    r'drop\s+(?:table|view)(?:\s+if\s+exists)?|'
+    r'truncate(?:\s+table)?|insert\s+(?:or\s+\w+\s+)?into|update|delete(?:\s+from)?|merge\s+into|alter\s+table)\s+'
     r'("(?:[^"]|"")+"|[^\s(;]+)',
     re.IGNORECASE,
 )
@@ -139,7 +149,7 @@ class Engine:
     # ------------------------------------------------------------------ sources
     def unique_name(self, name: str) -> str:
         base = (name or "T").strip() or "T"
-        existing = {t.upper() for t in self.table_names()} | RESERVED_TABLES
+        existing = {t.upper() for t in self.table_names()} | {v.upper() for v, _ in self.user_views()} | RESERVED_TABLES
         k, n = 1, base
         while n.upper() in existing:
             k += 1
@@ -159,12 +169,16 @@ class Engine:
             else:
                 name = self.unique_name(clean_name)
             self.put_arrow_table(name, ls.table)
+            col_orig_map = {
+                col.upper(): orig for col, orig in zip(ls.table.column_names, ls.original_names)
+            }
             info = SourceInfo(
                 name=name,
                 path=os.path.abspath(path),
                 sheet=sheet,
                 options=opts,
                 original_names=ls.original_names,
+                col_orig_map=col_orig_map,
                 above=ls.header_rows_above,
                 file_mtime=os.path.getmtime(path),
                 csv_encoding=ls.csv_encoding,
@@ -240,6 +254,41 @@ class Engine:
         order = {s.upper(): i for i, s in enumerate(self.sources)}
         out.sort(key=lambda ti: (0, order[ti.name.upper()]) if ti.source else (1, ti.name.upper()))
         return out
+
+    def user_views(self) -> list[tuple[str, str]]:
+        """Return [(view_name, create_view_sql), ...] for user-created views."""
+        with self.lock:
+            rows = self.con.execute(
+                "SELECT view_name, sql FROM duckdb_views() "
+                "WHERE schema_name='main' AND NOT internal AND NOT temporary "
+                "AND lower(view_name) <> 'dual' ORDER BY view_name"
+            ).fetchall()
+        return [(r[0], r[1]) for r in rows]
+
+    def views(self) -> list[TableInfo]:
+        """Return TableInfo entries (kind='view') for user-created views."""
+        with self.lock:
+            vrows = self.con.execute(
+                "SELECT view_name FROM duckdb_views() "
+                "WHERE schema_name='main' AND NOT internal AND NOT temporary "
+                "AND lower(view_name) <> 'dual' ORDER BY view_name"
+            ).fetchall()
+            if not vrows:
+                return []
+            crows = self.con.execute(
+                "SELECT table_name, column_name, data_type FROM duckdb_columns() "
+                "WHERE schema_name='main' AND NOT internal ORDER BY table_name, column_index"
+            ).fetchall()
+        cols: dict[str, list[tuple[str, str]]] = {}
+        for t, c, ty in crows:
+            cols.setdefault(t, []).append((c, ty))
+        return [TableInfo(v, "view", 0, cols.get(v, []), None) for (v,) in vrows]
+
+    def remove_view(self, name: str) -> None:
+        if name.strip().upper() in RESERVED_TABLES:
+            raise EngineError("不能移除系统保留虚拟表 DUAL。")
+        with self.lock:
+            self.con.execute(f"DROP VIEW IF EXISTS {qi(name)}")
 
     def row_count(self, name: str) -> int:
         with self.lock:
@@ -360,18 +409,30 @@ class Engine:
                 self.sources.pop(_unquote_ident(m_drop.group(1)).upper(), None)
             return
 
-        # 3. DML / ALTER COLUMN / TRUNCATE: mark target source table dirty
-        if kind not in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO", "ALTER"):
-            m_trunc = re.match(r'^\s*truncate\s+(?:table\s+)?("(?:[^"]|"")+"|[^\s(;]+)', duck_sql, re.I)
-            if m_trunc:
-                src = self.sources.get(_unquote_ident(m_trunc.group(1)).upper())
+        # 3. TRUNCATE [TABLE] <name>: DuckDB reports kind == "DELETE", so check before DML regex (R2)
+        m_trunc = _TRUNCATE_TBL_RE.match(duck_sql)
+        if m_trunc:
+            src = self.sources.get(_unquote_ident(m_trunc.group(1)).upper())
+            if src:
+                src.dirty = True
+            return
+
+        # 4. CREATE [OR REPLACE] TABLE <existing_source>: replacing an imported source marks it dirty (R5)
+        if kind == "CREATE":
+            m_cr = _CREATE_TBL_RE.match(duck_sql)
+            if m_cr:
+                src = self.sources.get(_unquote_ident(m_cr.group(1)).upper())
                 if src:
                     src.dirty = True
             return
 
+        # 5. DML / ALTER COLUMN: mark target source table dirty
+        if kind not in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO", "ALTER"):
+            return
+
         m = re.search(
-            r'^\s*(?:insert\s+(?:or\s+\w+\s+)?into|update|delete\s+from|merge\s+into|alter\s+table)\s+'
-            r'("(?:[^"]|"")+"|[^\s(]+)',
+            r'^\s*(?:insert\s+(?:or\s+\w+\s+)?into|update|delete(?:\s+from)?|merge\s+into|alter\s+table)\s+'
+            r'("(?:[^"]|"")+"|[^\s(;]+)',
             duck_sql,
             re.I,
         )
@@ -400,7 +461,12 @@ class Engine:
         return [(r[0], r[1]) for r in rows]
 
     # ------------------------------------------------------------------ saving
-    def write_back(self, name: str) -> str:
+    def write_back(
+        self,
+        name: str,
+        escape_csv_formulas: bool = False,
+        allow_fast_fallback: bool = True,
+    ) -> str:
         """Write the current table content back into its source file. Returns the backup path."""
         src = self.sources.get(name.upper())
         if not src:
@@ -412,12 +478,12 @@ class Engine:
         backup = backup_file(src.path)
         from .exporter import write_back_excel, write_csv
         from .loader import normalize_identifier
-        orig_map: dict[str, str] = {}
+        orig_map: dict[str, str] = dict(src.col_orig_map)
         for o in src.original_names:
             if o:
                 orig_map.setdefault(normalize_identifier(o, "").upper(), o)
                 orig_map.setdefault(o.upper(), o)
-        headers = [orig_map.get(col.upper(), col) for col in tbl.column_names]
+        headers = [orig_map[col.upper()] if col.upper() in orig_map else col for col in tbl.column_names]
         if ext in CSV_EXT:
             write_csv(
                 tbl,
@@ -426,11 +492,20 @@ class Engine:
                 encoding=src.csv_encoding,
                 delimiter=src.csv_delimiter,
                 above=src.above,
+                escape_formulas=escape_csv_formulas,
             )
         else:
-            write_back_excel(src.path, src.sheet, tbl, headers, src.above)
+            write_back_excel(
+                src.path,
+                src.sheet,
+                tbl,
+                headers,
+                src.above,
+                allow_fast_fallback=allow_fast_fallback,
+            )
         src.file_mtime = os.path.getmtime(src.path)
         src.original_names = headers
+        src.col_orig_map = {col.upper(): h for col, h in zip(tbl.column_names, headers)}
         src.dirty = False
         return backup
 

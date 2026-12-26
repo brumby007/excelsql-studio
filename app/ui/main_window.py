@@ -287,11 +287,13 @@ class MainWindow(QMainWindow):
     def _sync_catalog(self) -> None:
         self.source_panel.refresh()
         tables = self.engine.tables()
-        schema_cols = {ti.name: [c for c, _ in ti.columns] for ti in tables}
+        views = self.engine.views()
+        schema_cols = {ti.name: [c for c, _ in ti.columns] for ti in (tables + views)}
         self.editor_area.set_schema(schema_cols)
         dirty_n = sum(1 for ti in tables if ti.source and ti.source.dirty)
+        view_txt = f"、{len(views)} 个视图" if views else ""
         dirty_txt = f"（{dirty_n} 张已修改未保存 *）" if dirty_n else ""
-        self.status_tables.setText(f"已加载 {len(tables)} 张表{dirty_txt}")
+        self.status_tables.setText(f"已加载 {len(tables)} 张表{view_txt}{dirty_txt}")
 
     # ---------------------------------------------------------------- query execution
     def _insert_into_editor(self, text: str) -> None:
@@ -398,7 +400,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- comparison wizard & save menu
     def open_compare_wizard(self) -> None:
-        if not self.engine.table_names():
+        if not self.engine.table_names() and not self.engine.user_views():
             ans = QMessageBox.question(
                 self,
                 "尚未导入表格",
@@ -431,20 +433,31 @@ class MainWindow(QMainWindow):
 
     def _populate_save_table_menu(self) -> None:
         self._save_tbl_menu.clear()
-        tables = self.engine.tables()
+        tables = self.engine.tables() + self.engine.views()
         if not tables:
             act = self._save_tbl_menu.addAction("（当前尚未加载任何表）")
             act.setEnabled(False)
-            return
-        for ti in tables:
-            mark = " *" if (ti.source and ti.source.dirty) else ""
-            sub = self._save_tbl_menu.addMenu(f"{ti.name}{mark}")
-            sub.addAction("💾 另存为新 Excel / CSV…", lambda t=ti.name: self.source_panel.save_table_as_new_file(t))
-            if ti.source:
-                sub.addAction(
-                    "📝 写回原文件（自动备份原文件）",
-                    lambda t=ti.name: self.source_panel.write_back_to_source(t),
-                )
+        else:
+            for ti in tables:
+                mark = " *" if (ti.source and ti.source.dirty) else ""
+                prefix = "👁 " if ti.kind == "view" else ""
+                sub = self._save_tbl_menu.addMenu(f"{prefix}{ti.name}{mark}")
+                sub.addAction("💾 另存为新 Excel / CSV…", lambda t=ti.name: self.source_panel.save_table_as_new_file(t))
+                if ti.source:
+                    sub.addAction(
+                        "📝 写回原文件（自动备份原文件）",
+                        lambda t=ti.name: self.source_panel.write_back_to_source(t),
+                    )
+        self._save_tbl_menu.addSeparator()
+        act_esc_save = self._save_tbl_menu.addAction("CSV 另存为时防公式注入 (= + - @)")
+        act_esc_save.setCheckable(True)
+        act_esc_save.setChecked(self.source_panel.escape_csv_formulas)
+        act_esc_save.toggled.connect(lambda v: setattr(self.source_panel, "escape_csv_formulas", bool(v)))
+
+        act_esc_wb = self._save_tbl_menu.addAction("CSV 写回原文件时也防公式注入")
+        act_esc_wb.setCheckable(True)
+        act_esc_wb.setChecked(self.source_panel.escape_csv_on_write_back)
+        act_esc_wb.toggled.connect(lambda v: setattr(self.source_panel, "escape_csv_on_write_back", bool(v)))
 
     def export_active_result(self) -> None:
         grid = self.result_area.current_result_grid()
@@ -479,6 +492,8 @@ class MainWindow(QMainWindow):
                 tbl = self.engine.query_arrow(f"SELECT * FROM {qi(ti.name)}")
                 dirty_overrides[ti.name] = encode_arrow_table(tbl)
 
+        views_list = [{"name": vname, "sql": vsql} for vname, vsql in self.engine.user_views()]
+
         ws = Workspace(
             sources=[
                 WorkspaceSource(
@@ -495,11 +510,16 @@ class MainWindow(QMainWindow):
             mode=self.engine.mode,
             derived_tables=derived_list,
             dirty_overrides=dirty_overrides,
+            views=views_list,
         )
         try:
             ws.save(path)
             self.workspace_path = path
-            note = "（已一并保存中间表与内存修改快照；原 Excel 文件未改动）" if (derived_list or dirty_overrides) else ""
+            note = (
+                "（已一并保存中间表、视图与内存修改快照；原 Excel 文件未改动）"
+                if (derived_list or dirty_overrides or views_list)
+                else ""
+            )
             self.status_msg.setText(f"✔ 工作区已保存：{path}{note}")
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "保存工作区失败", str(exc))
@@ -528,6 +548,8 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "打开工作区失败", str(exc))
             return
+        for vname, _ in list(self.engine.user_views()):
+            self.engine.remove_view(vname)
         for t in list(self.engine.table_names()):
             self.engine.remove_table(t)
         missing: list[str] = []
@@ -551,6 +573,25 @@ class MainWindow(QMainWindow):
                     self.engine.put_arrow_table(dname, decode_arrow_table(b64))
                 except Exception as exc:  # noqa: BLE001
                     missing.append(f"中间表 {dname} ({exc})")
+
+        pending_views = [v for v in ws.views if v.get("name") and v.get("sql")]
+        for _pass in range(max(1, len(pending_views))):
+            if not pending_views:
+                break
+            next_pending: list[dict] = []
+            progressed = False
+            for v_item in pending_views:
+                try:
+                    with self.engine.lock:
+                        self.engine.con.execute(v_item["sql"])
+                    progressed = True
+                except Exception:  # noqa: BLE001
+                    next_pending.append(v_item)
+            pending_views = next_pending
+            if not progressed:
+                break
+        for v_item in pending_views:
+            missing.append(f"视图 {v_item.get('name')}（依赖对象不存在）")
 
         self.editor_area.load_scripts(ws.scripts)
         self.saved_compares = [CompareSpec.from_dict(d) for d in ws.compares]

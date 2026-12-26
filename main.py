@@ -23,6 +23,9 @@ def main() -> int:
 
     win = MainWindow()
     if "--self-test" in sys.argv:
+        import openpyxl  # noqa: F401
+        import PIL.Image  # noqa: F401
+
         win.load_demo_dataset()
         if win._worker is not None:
             win._worker.wait(10000)

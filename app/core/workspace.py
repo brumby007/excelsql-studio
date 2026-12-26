@@ -41,6 +41,7 @@ class Workspace:
     mode: str = "oracle"
     derived_tables: list[dict] = field(default_factory=list)   # [{"name": str, "parquet_b64": str}]
     dirty_overrides: dict[str, str] = field(default_factory=dict)  # {source_table_name: parquet_b64}
+    views: list[dict] = field(default_factory=list)            # [{"name": str, "sql": str}]
 
     def save(self, path: str) -> None:
         base = os.path.dirname(os.path.abspath(path))
@@ -61,6 +62,7 @@ class Workspace:
             "compares": self.compares,
             "derived_tables": self.derived_tables,
             "dirty_overrides": self.dirty_overrides,
+            "views": self.views,
         }
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -78,6 +80,7 @@ class Workspace:
             compares=data.get("compares", []),
             derived_tables=data.get("derived_tables", []),
             dirty_overrides=data.get("dirty_overrides", {}),
+            views=data.get("views", []),
         )
         for s in data.get("sources", []):
             p = s.get("path", "")
