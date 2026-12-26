@@ -1,0 +1,351 @@
+"""Read Excel / CSV files into typed Arrow tables.
+
+Excel is read with python-calamine (Rust) and every column is typed by looking
+at the real cell types:
+
+* only numbers           -> BIGINT (all integral) or DECIMAL(38, s) (exact, like Oracle NUMBER)
+* only dates/datetimes   -> DATE (all midnight) or TIMESTAMP
+* only booleans          -> BOOLEAN
+* anything mixed / text  -> VARCHAR (numbers rendered without a trailing ".0")
+
+In "text" mode every column becomes VARCHAR, which keeps leading zeros and long
+codes intact - handy when comparing ids.
+"""
+from __future__ import annotations
+
+import csv
+import datetime as _dt
+import decimal
+import hashlib
+import io
+import os
+import re
+from dataclasses import dataclass, field, asdict
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+EXCEL_EXT = {".xlsx", ".xlsm", ".xls", ".xlsb", ".ods"}
+CSV_EXT = {".csv", ".txt", ".tsv"}
+SUPPORTED_EXT = EXCEL_EXT | CSV_EXT
+
+
+@dataclass
+class LoadOptions:
+    header_row: int = 1          # 1-based row number of the header line
+    type_mode: str = "auto"      # "auto" | "text"
+    normalize_names: bool = True  # make column names usable without quotes
+    empty_as_null: bool = True   # Oracle semantics: '' is NULL
+    trim: bool = True            # trim leading/trailing blanks of text cells
+
+    def key(self) -> str:
+        return f"{self.header_row}|{self.type_mode}|{self.normalize_names}|{self.empty_as_null}|{self.trim}"
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "LoadOptions":
+        o = cls()
+        for k, v in (d or {}).items():
+            if hasattr(o, k):
+                setattr(o, k, v)
+        return o
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class LoadedSheet:
+    table: pa.Table
+    original_names: list[str]            # header text exactly as in the file
+    header_rows_above: list[list] = field(default_factory=list)  # rows above the header (kept for write-back)
+
+
+class LoadError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- names
+_BAD_CHARS = re.compile(r"[^\w]+", re.UNICODE)
+
+
+def normalize_identifier(name: str, fallback: str) -> str:
+    n = _BAD_CHARS.sub("_", str(name).strip()).strip("_")
+    if not n:
+        n = fallback
+    if n[0].isdigit():
+        n = "C_" + n
+    return n
+
+
+def make_column_names(raw: list, normalize: bool) -> tuple[list[str], list[str]]:
+    originals, names, seen = [], [], {}
+    for i, v in enumerate(raw):
+        text = cell_to_text(v).strip().replace("\r", " ").replace("\n", " ")
+        originals.append(text)
+        name = normalize_identifier(text, f"COL_{i + 1}") if normalize else (text or f"COL_{i + 1}")
+        base, k = name, 1
+        while name.upper() in seen:
+            k += 1
+            name = f"{base}_{k}"
+        seen[name.upper()] = True
+        names.append(name)
+    return names, originals
+
+
+def table_name_for(path: str, sheet: str | None, multi_sheet: bool) -> str:
+    stem = os.path.splitext(os.path.basename(path))[0]
+    name = f"{stem}_{sheet}" if (multi_sheet and sheet) else stem
+    return normalize_identifier(name, "T")
+
+
+# --------------------------------------------------------------------------- cells
+def cell_to_text(v) -> str:
+    if v is None:
+        return ""
+    t = type(v)
+    if t is str:
+        return v
+    if t is float:
+        if v.is_integer() and abs(v) < 1e16:
+            return str(int(v))
+        return repr(v)
+    if t is bool:
+        return "TRUE" if v else "FALSE"
+    if t is _dt.datetime:
+        if v.microsecond:
+            return v.isoformat(sep=" ")
+        return v.strftime("%Y-%m-%d %H:%M:%S") if (v.hour or v.minute or v.second) else v.strftime("%Y-%m-%d")
+    if t is _dt.date:
+        return v.isoformat()
+    if t is _dt.time:
+        return v.strftime("%H:%M:%S")
+    return str(v)
+
+
+def _decimal_scale(arr: pa.Array) -> int | None:
+    """Smallest scale s (0..10) so that round(x, s) == x for every value; None if > 10."""
+    for s in range(0, 11):
+        if pc.all(pc.equal(pc.round(arr, s), arr)).as_py() in (True, None):
+            return s
+    return None
+
+
+def build_column(values: list, opts: LoadOptions) -> pa.Array:
+    # normalise blanks
+    if opts.trim or opts.empty_as_null:
+        out = []
+        ap = out.append
+        trim, ean = opts.trim, opts.empty_as_null
+        for v in values:
+            if type(v) is str:
+                if trim:
+                    v = v.strip()
+                if ean and v == "":
+                    v = None
+            ap(v)
+        values = out
+
+    if opts.type_mode == "text":
+        return pa.array([None if v is None else cell_to_text(v) for v in values], pa.string())
+
+    kinds = set(map(type, values))
+    kinds.discard(type(None))
+    if not kinds:
+        return pa.array([None] * len(values), pa.string())
+
+    if kinds <= {float, int}:
+        arr = pa.array(values, pa.float64())
+        valid = pc.drop_null(arr)
+        integral = pc.all(pc.equal(pc.floor(valid), valid)).as_py() in (True, None)
+        if integral and (len(valid) == 0 or pc.max(pc.abs(valid)).as_py() < 9.0e15):
+            return pc.cast(arr, pa.int64())
+        s = _decimal_scale(valid)
+        if s is None:
+            s = 10
+        # exact decimal (like Oracle NUMBER) - avoids 0.1+0.2 != 0.3 surprises
+        return pc.cast(pc.round(arr, s), pa.decimal128(38, s), safe=False)
+
+    if kinds <= {_dt.date, _dt.datetime}:
+        if _dt.datetime in kinds:
+            vals = [v if (v is None or type(v) is _dt.datetime) else _dt.datetime(v.year, v.month, v.day) for v in values]
+            return pa.array(vals, pa.timestamp("us"))
+        return pa.array(values, pa.date32())
+
+    if kinds == {bool}:
+        return pa.array(values, pa.bool_())
+
+    return pa.array([None if v is None else cell_to_text(v) for v in values], pa.string())
+
+
+def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
+    hr = max(1, int(opts.header_row)) - 1
+    above = [list(r) for r in rows[:hr]]
+    if len(rows) <= hr:
+        return LoadedSheet(pa.table({}), [], above)
+    header = list(rows[hr])
+    data = rows[hr + 1:]
+    width = max([len(header)] + [len(r) for r in data]) if data else len(header)
+    if any(len(r) != width for r in data):
+        data = [list(r) + [None] * (width - len(r)) for r in data]
+
+    # drop trailing completely-empty rows
+    def _empty(r):
+        return all((v is None or v == "") for v in r)
+
+    end = len(data)
+    while end and _empty(data[end - 1]):
+        end -= 1
+    data = data[:end]
+
+    # drop trailing columns that have no header and no data
+    cols = list(zip(*data)) if data else [() for _ in range(width)]
+    while width and (width > len(header) or header[width - 1] in (None, "")):
+        if width - 1 < len(cols) and any(v not in (None, "") for v in cols[width - 1]):
+            break
+        width -= 1
+    header = (header + [""] * width)[:width]
+    names, originals = make_column_names(header, opts.normalize_names)
+    arrays = []
+    for i in range(width):
+        col = list(cols[i]) if i < len(cols) else [None] * len(data)
+        arrays.append(build_column(col, opts))
+    return LoadedSheet(pa.Table.from_arrays(arrays, names=names), originals, above)
+
+
+# --------------------------------------------------------------------------- excel
+def list_sheets(path: str) -> list[str]:
+    ext = os.path.splitext(path)[1].lower()
+    if ext in CSV_EXT:
+        return [""]
+    from python_calamine import CalamineWorkbook
+    try:
+        wb = CalamineWorkbook.from_path(path)
+    except Exception as e:  # noqa: BLE001
+        raise LoadError(f"无法打开文件：{path}\n{e}") from e
+    try:
+        return list(wb.sheet_names)
+    finally:
+        try:
+            wb.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def read_excel_sheet(path: str, sheet: str, opts: LoadOptions) -> LoadedSheet:
+    from python_calamine import CalamineWorkbook
+    try:
+        wb = CalamineWorkbook.from_path(path)
+    except Exception as e:  # noqa: BLE001
+        raise LoadError(f"无法打开文件：{path}\n{e}") from e
+    try:
+        rows = wb.get_sheet_by_name(sheet).to_python(skip_empty_area=False)
+    except Exception as e:  # noqa: BLE001
+        raise LoadError(f"读取工作表失败：{sheet}\n{e}") from e
+    finally:
+        try:
+            wb.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return rows_to_table(rows, opts)
+
+
+# --------------------------------------------------------------------------- csv
+def _decode_bytes(raw: bytes) -> str:
+    for enc in ("utf-8-sig", "gb18030", "utf-16"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+def read_csv(path: str, opts: LoadOptions) -> LoadedSheet:
+    with open(path, "rb") as f:
+        text = _decode_bytes(f.read())
+    sample = text[:65536]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
+        delim = dialect.delimiter
+    except csv.Error:
+        delim = "\t" if path.lower().endswith(".tsv") else ","
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    if opts.type_mode == "auto":
+        rows = [rows[i] if i < opts.header_row else [_guess(v) for v in rows[i]] for i in range(len(rows))]
+    return rows_to_table(rows, opts)
+
+
+_NUM_RE = re.compile(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$")
+_DATE_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}( \d{1,2}:\d{2}(:\d{2})?)?$")
+
+
+def _guess(v: str):
+    s = v.strip()
+    if not s:
+        return v
+    if _NUM_RE.match(s):
+        # keep codes with leading zeros as text
+        if len(s) > 1 and s[0] == "0" and s[1].isdigit():
+            return v
+        if len(s.replace("-", "").replace(".", "")) > 15:
+            return v
+        return float(s)
+    if _DATE_RE.match(s):
+        try:
+            s2 = s.replace("/", "-")
+            if " " in s2:
+                fmt = "%Y-%m-%d %H:%M:%S" if s2.count(":") == 2 else "%Y-%m-%d %H:%M"
+                return _dt.datetime.strptime(s2, fmt)
+            return _dt.datetime.strptime(s2, "%Y-%m-%d").date()
+        except ValueError:
+            return v
+    return v
+
+
+# --------------------------------------------------------------------------- cache
+def cache_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".cache")
+    d = os.path.join(base, "ExcelSQL", "cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _cache_key(path: str, sheet: str, opts: LoadOptions) -> str:
+    st = os.stat(path)
+    raw = f"v3|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True) -> LoadedSheet:
+    """Load one sheet (sheet='' for CSV) into a LoadedSheet, using a parquet cache."""
+    import json
+    import pyarrow.parquet as pq
+
+    if not os.path.exists(path):
+        raise LoadError(f"文件不存在：{path}")
+    key = _cache_key(path, sheet, opts) if use_cache else None
+    if key:
+        pfile = os.path.join(cache_dir(), key + ".parquet")
+        mfile = os.path.join(cache_dir(), key + ".json")
+        if os.path.exists(pfile) and os.path.exists(mfile):
+            try:
+                with open(mfile, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                return LoadedSheet(pq.read_table(pfile), meta["original_names"], meta.get("above", []))
+            except Exception:  # noqa: BLE001
+                pass
+    ext = os.path.splitext(path)[1].lower()
+    if ext in CSV_EXT:
+        ls = read_csv(path, opts)
+    elif ext in EXCEL_EXT:
+        ls = read_excel_sheet(path, sheet, opts)
+    else:
+        raise LoadError(f"不支持的文件类型：{ext}")
+    if key and ls.table.num_columns:
+        try:
+            pq.write_table(ls.table, pfile)
+            with open(mfile, "w", encoding="utf-8") as f:
+                json.dump({"original_names": ls.original_names,
+                           "above": [[cell_to_text(c) for c in r] for r in ls.header_rows_above]}, f, ensure_ascii=False)
+        except Exception:  # noqa: BLE001
+            pass
+    return ls

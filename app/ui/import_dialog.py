@@ -1,0 +1,237 @@
+"""Excel / CSV import options and multi-sheet selection dialog with live preview."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QSpinBox,
+    QSplitter,
+    QTableView,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.loader import LoadError, LoadOptions, list_sheets, load_sheet, table_name_for
+from .result_view import ArrowTableModel
+
+
+@dataclass
+class ImportItem:
+    path: str
+    sheet: str
+    table_name: str
+    options: LoadOptions
+
+
+class ImportDialog(QDialog):
+    """Let user pick sheets, customize table names, choose type mode & preview data."""
+
+    def __init__(
+        self,
+        paths: list[str],
+        preset_options: LoadOptions | None = None,
+        preset_sheet: str | None = None,
+        preset_table_name: str | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("导入 Excel / CSV 数据源")
+        self.resize(860, 560)
+        self._entries: list[tuple[str, str]] = []  # (path, sheet)
+
+        opts = preset_options or LoadOptions()
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        # Top options box
+        opt_box = QGroupBox("读取选项（比对工号/身份证/长编码建议选“全部按文本读取”，防止丢失前导 0）", self)
+        form = QFormLayout(opt_box)
+        row1 = QHBoxLayout()
+
+        self.spin_header = QSpinBox()
+        self.spin_header.setRange(1, 100)
+        self.spin_header.setValue(opts.header_row)
+        self.spin_header.valueChanged.connect(self._refresh_preview)
+        row1.addWidget(QLabel("表头所在行："))
+        row1.addWidget(self.spin_header)
+        row1.addSpacing(16)
+
+        self.combo_type = QComboBox()
+        self.combo_type.addItem("自动识别数值与日期（推荐汇总计算）", "auto")
+        self.combo_type.addItem("全部按文本读取（保留前导 0 / 长数字编码）", "text")
+        self.combo_type.setCurrentIndex(1 if opts.type_mode == "text" else 0)
+        self.combo_type.currentIndexChanged.connect(self._refresh_preview)
+        row1.addWidget(QLabel("列类型策略："))
+        row1.addWidget(self.combo_type, 1)
+        form.addRow(row1)
+
+        row2 = QHBoxLayout()
+        self.chk_trim = QCheckBox("自动去除文本首尾空格")
+        self.chk_trim.setChecked(opts.trim)
+        self.chk_trim.toggled.connect(self._refresh_preview)
+        row2.addWidget(self.chk_trim)
+
+        self.chk_empty_null = QCheckBox("空字符串视同 NULL（与 Oracle 一致）")
+        self.chk_empty_null.setChecked(opts.empty_as_null)
+        self.chk_empty_null.toggled.connect(self._refresh_preview)
+        row2.addWidget(self.chk_empty_null)
+
+        self.chk_norm = QCheckBox("规范化特殊列名（把空格/括号转为下划线，无需双引号）")
+        self.chk_norm.setChecked(opts.normalize_names)
+        self.chk_norm.toggled.connect(self._refresh_preview)
+        row2.addWidget(self.chk_norm)
+        row2.addStretch(1)
+        form.addRow(row2)
+        root.addWidget(opt_box)
+
+        # Middle splitter: sheet list + 30-row preview
+        splitter = QSplitter(Qt.Vertical, self)
+
+        top_w = QWidget()
+        tl = QVBoxLayout(top_w)
+        tl.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("勾选要导入的工作表（双击“目标表名”可改名，例如改成 A、B、C、D）："))
+        bar.addStretch(1)
+        btn_all = QPushButton("全选")
+        btn_all.clicked.connect(lambda: self._set_all_checked(True))
+        btn_none = QPushButton("全不选")
+        btn_none.clicked.connect(lambda: self._set_all_checked(False))
+        bar.addWidget(btn_all)
+        bar.addWidget(btn_none)
+        tl.addLayout(bar)
+
+        self.sheet_table = QTableWidget(0, 3, top_w)
+        self.sheet_table.setHorizontalHeaderLabels(["导入 / 文件名", "工作表 (Sheet)", "SQL 中的目标表名（可编辑）"])
+        self.sheet_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.sheet_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.sheet_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.sheet_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.sheet_table.currentCellChanged.connect(lambda *_: self._refresh_preview())
+        tl.addWidget(self.sheet_table, 1)
+        splitter.addWidget(top_w)
+
+        bot_w = QWidget()
+        bl = QVBoxLayout(bot_w)
+        bl.setContentsMargins(0, 4, 0, 0)
+        self.preview_label = QLabel("数据预览（前 30 行）：")
+        bl.addWidget(self.preview_label)
+        self.preview_view = QTableView(bot_w)
+        self.preview_view.setAlternatingRowColors(True)
+        self.preview_view.verticalHeader().setDefaultSectionSize(24)
+        bl.addWidget(self.preview_view, 1)
+        splitter.addWidget(bot_w)
+        splitter.setSizes([240, 220])
+        root.addWidget(splitter, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        buttons.button(QDialogButtonBox.Ok).setText("确定导入")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self._populate(paths, preset_sheet, preset_table_name)
+        if self.sheet_table.rowCount() > 0:
+            self.sheet_table.selectRow(0)
+            self._refresh_preview()
+
+    def _populate(self, paths: list[str], preset_sheet: str | None, preset_table_name: str | None) -> None:
+        for p in paths:
+            try:
+                sheets = list_sheets(p)
+            except LoadError as exc:
+                QMessageBox.warning(self, "读取文件失败", str(exc))
+                continue
+            multi = len(sheets) > 1
+            for s in sheets:
+                if preset_sheet is not None and s != preset_sheet:
+                    continue
+                r = self.sheet_table.rowCount()
+                self.sheet_table.insertRow(r)
+                self._entries.append((p, s))
+
+                it_file = QTableWidgetItem(os.path.basename(p))
+                it_file.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                it_file.setCheckState(Qt.Checked)
+                it_file.setToolTip(p)
+
+                it_sheet = QTableWidgetItem(s or "(CSV)")
+                it_sheet.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+
+                tname = preset_table_name or table_name_for(p, s, multi)
+                it_name = QTableWidgetItem(tname)
+                it_name.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable)
+
+                self.sheet_table.setItem(r, 0, it_file)
+                self.sheet_table.setItem(r, 1, it_sheet)
+                self.sheet_table.setItem(r, 2, it_name)
+
+    def _set_all_checked(self, checked: bool) -> None:
+        state = Qt.Checked if checked else Qt.Unchecked
+        for r in range(self.sheet_table.rowCount()):
+            it = self.sheet_table.item(r, 0)
+            if it:
+                it.setCheckState(state)
+
+    def current_options(self) -> LoadOptions:
+        return LoadOptions(
+            header_row=self.spin_header.value(),
+            type_mode=self.combo_type.currentData(),
+            normalize_names=self.chk_norm.isChecked(),
+            empty_as_null=self.chk_empty_null.isChecked(),
+            trim=self.chk_trim.isChecked(),
+        )
+
+    def _refresh_preview(self) -> None:
+        row = self.sheet_table.currentRow()
+        if row < 0 or row >= len(self._entries):
+            return
+        path, sheet = self._entries[row]
+        try:
+            ls = load_sheet(path, sheet, self.current_options(), use_cache=False)
+            sub = ls.table.slice(0, 30)
+            model = ArrowTableModel(sub, parent=self.preview_view)
+            self.preview_view.setModel(model)
+            types_str = "，".join(f"{f.name}:{f.type}" for f in list(ls.table.schema)[:6])
+            if ls.table.num_columns > 6:
+                types_str += " …"
+            self.preview_label.setText(
+                f"数据预览（{os.path.basename(path)} {sheet} — 共 {ls.table.num_rows:,} 行，{ls.table.num_columns} 列 | {types_str}）："
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.preview_label.setText(f"预览失败：{exc}")
+
+    def selected_items(self) -> list[ImportItem]:
+        opts = self.current_options()
+        items: list[ImportItem] = []
+        for r, (path, sheet) in enumerate(self._entries):
+            it_chk = self.sheet_table.item(r, 0)
+            it_name = self.sheet_table.item(r, 2)
+            if it_chk and it_chk.checkState() == Qt.Checked:
+                tname = (it_name.text().strip() if it_name else "") or table_name_for(path, sheet, False)
+                items.append(ImportItem(path=path, sheet=sheet, table_name=tname, options=opts))
+        return items
+
+    def _on_accept(self) -> None:
+        if not self.selected_items():
+            QMessageBox.information(self, "未选择工作表", "请至少勾选一个要导入的工作表。")
+            return
+        self.accept()

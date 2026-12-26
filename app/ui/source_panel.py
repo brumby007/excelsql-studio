@@ -1,0 +1,428 @@
+"""Left-hand Data Sources panel: drag-and-drop Excel/CSV tree, write-back & save-as actions."""
+from __future__ import annotations
+
+import os
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.engine import Engine, EngineError, TableInfo, qi
+from ..core.exporter import save_table
+from ..core.loader import SUPPORTED_EXT
+from .import_dialog import ImportDialog
+
+
+def _short_type(duck_type: str) -> str:
+    u = duck_type.upper()
+    if u.startswith("VARCHAR") or u == "TEXT":
+        return "文本"
+    if u.startswith(("BIGINT", "INTEGER", "SMALLINT", "TINYINT", "HUGEINT")):
+        return "整数"
+    if u.startswith(("DECIMAL", "DOUBLE", "FLOAT", "NUMERIC", "REAL")):
+        return "数值"
+    if u.startswith("DATE"):
+        return "日期"
+    if u.startswith("TIMESTAMP"):
+        return "时间"
+    if u.startswith("BOOL"):
+        return "布尔"
+    return duck_type
+
+
+class DropTreeWidget(QTreeWidget):
+    filesDropped = Signal(list)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        paths: list[str] = []
+        for url in event.mimeData().urls():
+            local = url.toLocalFile()
+            if not local:
+                continue
+            if os.path.isdir(local):
+                for fn in sorted(os.listdir(local)):
+                    full = os.path.join(local, fn)
+                    if os.path.isfile(full) and os.path.splitext(fn)[1].lower() in SUPPORTED_EXT and not fn.startswith("~$"):
+                        paths.append(full)
+            elif os.path.splitext(local)[1].lower() in SUPPORTED_EXT:
+                paths.append(local)
+        if paths:
+            self.filesDropped.emit(paths)
+            event.acceptProposedAction()
+
+
+class SourcePanel(QWidget):
+    """Data source browser showing loaded Excel sheets and derived SQL tables."""
+
+    addFilesRequested = Signal()
+    filesDropped = Signal(list)
+    previewTableRequested = Signal(str)
+    insertSqlRequested = Signal(str)
+    runSqlTemplateRequested = Signal(str)
+    catalogChanged = Signal()
+
+    def __init__(self, engine: Engine, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.engine = engine
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 4, 6)
+        layout.setSpacing(6)
+
+        # Header buttons
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        btn_add = QPushButton("＋ 添加 Excel / CSV")
+        btn_add.setStyleSheet("font-weight: bold;")
+        btn_add.clicked.connect(self.addFilesRequested.emit)
+        top.addWidget(btn_add, 1)
+
+        btn_refresh = QPushButton("刷新")
+        btn_refresh.setToolTip("重新检查数据源文件状态并刷新列表")
+        btn_refresh.clicked.connect(self.refresh)
+        top.addWidget(btn_refresh)
+        layout.addLayout(top)
+
+        # Search input
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("🔍 搜索表名或列名…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._apply_search)
+        layout.addWidget(self.search_edit)
+
+        # Tree
+        self.tree = DropTreeWidget(self)
+        self.tree.setObjectName("sourceTree")
+        self.tree.setHeaderLabels(["数据源 / 字段", "类型 / 来源"])
+        self.tree.setColumnWidth(0, 185)
+        self.tree.filesDropped.connect(self.filesDropped.emit)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._on_context_menu)
+        self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
+        layout.addWidget(self.tree, 1)
+
+        self.hint_label = QLabel("提示：可直接拖入 Excel 文件；右键表可写回原文件或另存为新文件")
+        self.hint_label.setObjectName("hint")
+        self.hint_label.setWordWrap(True)
+        layout.addWidget(self.hint_label)
+
+    def refresh(self) -> None:
+        expanded: set[str] = set()
+        for i in range(self.tree.topLevelItemCount()):
+            grp = self.tree.topLevelItem(i)
+            for j in range(grp.childCount()):
+                ch = grp.child(j)
+                if ch.isExpanded():
+                    expanded.add(ch.data(0, Qt.UserRole + 1) or "")
+
+        self.tree.clear()
+        tables = self.engine.tables()
+        src_tables = [t for t in tables if t.kind == "source"]
+        der_tables = [t for t in tables if t.kind != "source"]
+
+        bold = QFont()
+        bold.setBold(True)
+
+        if src_tables:
+            grp_src = QTreeWidgetItem(self.tree, [f"Excel 数据源 ({len(src_tables)})", ""])
+            grp_src.setFont(0, bold)
+            grp_src.setExpanded(True)
+            for ti in src_tables:
+                self._add_table_node(grp_src, ti, ti.name in expanded or len(tables) <= 4)
+
+        if der_tables:
+            grp_der = QTreeWidgetItem(self.tree, [f"中间表 ({len(der_tables)})", ""])
+            grp_der.setFont(0, bold)
+            grp_der.setExpanded(True)
+            for ti in der_tables:
+                self._add_table_node(grp_der, ti, ti.name in expanded)
+
+        if not tables:
+            empty = QTreeWidgetItem(self.tree, ["尚未添加 Excel 文件", "点击上方按钮或拖入文件"])
+            empty.setDisabled(True)
+
+        self._apply_search(self.search_edit.text())
+
+    def _add_table_node(self, parent_item: QTreeWidgetItem, ti: TableInfo, expand: bool) -> None:
+        try:
+            nrows = self.engine.row_count(ti.name)
+        except Exception:  # noqa: BLE001
+            nrows = ti.rows
+        mark = ""
+        sub_info = f"{nrows:,} 行"
+        if ti.source:
+            if ti.source.dirty:
+                mark += " *"
+            if ti.source.file_changed():
+                mark += " ⟳"
+            sub_info = f"{nrows:,} 行 · {ti.source.display_file}"
+
+        icon = "📄 " if ti.source else "🗂 "
+        node = QTreeWidgetItem(parent_item, [f"{icon}{ti.name}{mark}", sub_info])
+        node.setData(0, Qt.UserRole, "table")
+        node.setData(0, Qt.UserRole + 1, ti.name)
+        if ti.source:
+            tip = f"表名：{ti.name}\n行数：{nrows:,}\n文件：{ti.source.path}"
+            if ti.source.sheet:
+                tip += f"\n工作表：{ti.source.sheet}"
+            if ti.source.dirty:
+                tip += "\n状态：已在内存中修改（原文件未改动，可右键写回或另存为）"
+            if ti.source.file_changed():
+                tip += "\n提示：磁盘上的原文件已发生变动，可右键重新加载"
+            node.setToolTip(0, tip)
+            node.setToolTip(1, tip)
+            if ti.source.dirty:
+                node.setForeground(0, QColor("#D83B01"))
+
+        for idx, (col_name, col_type) in enumerate(ti.columns):
+            orig = ""
+            if ti.source and idx < len(ti.source.original_names):
+                raw = ti.source.original_names[idx]
+                if raw and raw != col_name:
+                    orig = f" (原: {raw})"
+            c_item = QTreeWidgetItem(node, [f"  · {col_name}", f"{_short_type(col_type)}{orig}"])
+            c_item.setData(0, Qt.UserRole, "column")
+            c_item.setData(0, Qt.UserRole + 1, col_name)
+            c_item.setData(0, Qt.UserRole + 2, ti.name)
+            c_item.setToolTip(0, f"{ti.name}.{col_name}  [{col_type}]{orig}\n双击插入列名到 SQL 编辑器")
+        node.setExpanded(expand)
+
+    def _apply_search(self, text: str) -> None:
+        kw = text.strip().lower()
+        for i in range(self.tree.topLevelItemCount()):
+            grp = self.tree.topLevelItem(i)
+            if grp.childCount() == 0:
+                continue
+            any_grp_vis = False
+            for j in range(grp.childCount()):
+                tbl = grp.child(j)
+                tname = (tbl.data(0, Qt.UserRole + 1) or "").lower()
+                t_match = (not kw) or (kw in tname)
+                any_col_match = False
+                for k in range(tbl.childCount()):
+                    col = tbl.child(k)
+                    cname = (col.data(0, Qt.UserRole + 1) or "").lower()
+                    c_vis = t_match or (kw in cname)
+                    col.setHidden(not c_vis)
+                    if kw and kw in cname:
+                        any_col_match = True
+                vis = t_match or any_col_match
+                tbl.setHidden(not vis)
+                if kw and any_col_match:
+                    tbl.setExpanded(True)
+                if vis:
+                    any_grp_vis = True
+            grp.setHidden(not any_grp_vis)
+
+    def _on_item_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        kind = item.data(0, Qt.UserRole)
+        if kind == "table":
+            self.previewTableRequested.emit(item.data(0, Qt.UserRole + 1))
+        elif kind == "column":
+            cname = item.data(0, Qt.UserRole + 1)
+            need_quote = not cname.isidentifier() and any(ch in cname for ch in " ()+-*/.")
+            self.insertSqlRequested.emit(qi(cname) if need_quote else cname)
+
+    def _find_table_info(self, tname: str) -> TableInfo | None:
+        for ti in self.engine.tables():
+            if ti.name.upper() == tname.upper():
+                return ti
+        return None
+
+    def _on_context_menu(self, pos) -> None:
+        item = self.tree.itemAt(pos)
+        if not item:
+            return
+        kind = item.data(0, Qt.UserRole)
+        if kind == "column":
+            cname = item.data(0, Qt.UserRole + 1)
+            tname = item.data(0, Qt.UserRole + 2)
+            menu = QMenu(self)
+            menu.addAction(f"插入列名 {cname}", lambda: self.insertSqlRequested.emit(cname))
+            menu.addAction(
+                f"按「{cname}」分组统计行数",
+                lambda: self.runSqlTemplateRequested.emit(
+                    f"SELECT {cname}, COUNT(*) AS 记录数\nFROM {tname}\nGROUP BY {cname}\nORDER BY 记录数 DESC;"
+                ),
+            )
+            menu.addAction(
+                f"查看「{cname}」去重值 (DISTINCT)",
+                lambda: self.runSqlTemplateRequested.emit(f"SELECT DISTINCT {cname} FROM {tname} ORDER BY 1;"),
+            )
+            menu.exec(self.tree.viewport().mapToGlobal(pos))
+            return
+
+        if kind != "table":
+            return
+
+        tname = item.data(0, Qt.UserRole + 1)
+        ti = self._find_table_info(tname)
+        if not ti:
+            return
+
+        menu = QMenu(self)
+        menu.addAction("预览前 200 行（双击表名）", lambda: self.previewTableRequested.emit(tname))
+        cols_str = ", ".join(c for c, _ in ti.columns) or "*"
+        menu.addAction(
+            "生成 SELECT 查询语句",
+            lambda: self.runSqlTemplateRequested.emit(f"SELECT {cols_str}\nFROM {tname}\nWHERE ROWNUM <= 100;"),
+        )
+        if ti.columns:
+            c0 = ti.columns[0][0]
+            menu.addAction(
+                "生成 GROUP BY 分组汇总模板",
+                lambda: self.runSqlTemplateRequested.emit(
+                    f"SELECT {c0}, COUNT(*) AS 笔数\nFROM {tname}\nGROUP BY {c0}\nORDER BY 笔数 DESC;"
+                ),
+            )
+        menu.addSeparator()
+
+        # Save-as & Write-back (explicit requirement #3: both write-back and save-as new file!)
+        menu.addAction("💾 另存为新 Excel / CSV 文件…", lambda: self.save_table_as_new_file(tname))
+        if ti.source:
+            dirty_hint = "（有未保存修改 *）" if ti.source.dirty else ""
+            menu.addAction(
+                f"📝 写回原文件{dirty_hint}（自动备份原文件）",
+                lambda: self.write_back_to_source(tname),
+            )
+            menu.addSeparator()
+            menu.addAction("🔄 从原文件重新加载（放弃内存修改）", lambda: self.reload_source_table(tname))
+            menu.addAction("⚙️ 修改读取选项（如切换为纯文本模式）…", lambda: self.reconfigure_source(tname))
+
+        menu.addSeparator()
+        menu.addAction("✏️ 重命名表（如改为 A、B）…", lambda: self.rename_table_dialog(tname))
+        menu.addAction("🗑 移除该表", lambda: self.remove_table_dialog(tname))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    # ---------------------------------------------------------------- table operations
+    def save_table_as_new_file(self, tname: str) -> None:
+        path, filt = QFileDialog.getSaveFileName(
+            self,
+            f"将表「{tname}」另存为新文件",
+            f"{tname}.xlsx",
+            "Excel 工作簿 (*.xlsx);;CSV 逗号分隔文件 (*.csv)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith((".xlsx", ".csv")):
+            path += ".csv" if "csv" in filt.lower() else ".xlsx"
+        try:
+            tbl = self.engine.query_arrow(f"SELECT * FROM {qi(tname)}")
+            save_table(tbl, path, sheet_name=tname[:31])
+            QMessageBox.information(self, "另存为成功", f"已将表「{tname}」（共 {tbl.num_rows:,} 行）保存至：\n{path}")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "保存失败", str(exc))
+
+    def write_back_to_source(self, tname: str) -> None:
+        src = self.engine.sources.get(tname.upper())
+        if not src:
+            return
+        ans = QMessageBox.question(
+            self,
+            "确认写回原文件",
+            f"即将把内存中表「{tname}」的当前数据写回原文件：\n{src.path}"
+            + (f"\n工作表：{src.sheet}" if src.sheet else "")
+            + "\n\n写回前会自动在同目录的「ExcelSQL_备份」文件夹下生成原文件备份。\n确定继续吗？",
+        )
+        if ans != QMessageBox.Yes:
+            return
+        try:
+            backup_path = self.engine.write_back(tname)
+            self.refresh()
+            QMessageBox.information(
+                self,
+                "写回成功",
+                f"已成功写回原文件：\n{src.path}\n\n原文件备份已保存至：\n{backup_path}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "写回失败", str(exc))
+
+    def reload_source_table(self, tname: str) -> None:
+        src = self.engine.sources.get(tname.upper())
+        if not src:
+            return
+        if src.dirty:
+            ans = QMessageBox.question(
+                self, "确认重新加载", f"表「{tname}」在内存中有增删改操作尚未保存，重新加载将恢复为原文件内容。确定继续吗？"
+            )
+            if ans != QMessageBox.Yes:
+                return
+        try:
+            self.engine.reload_source(tname)
+            self.refresh()
+            self.catalogChanged.emit()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "重新加载失败", str(exc))
+
+    def reconfigure_source(self, tname: str) -> None:
+        src = self.engine.sources.get(tname.upper())
+        if not src:
+            return
+        dlg = ImportDialog(
+            [src.path],
+            preset_options=src.options,
+            preset_sheet=src.sheet,
+            preset_table_name=src.name,
+            parent=self,
+        )
+        if dlg.exec() == ImportDialog.Accepted:
+            for it in dlg.selected_items():
+                try:
+                    if it.table_name.upper() != tname.upper():
+                        self.engine.remove_table(tname)
+                    self.engine.add_source(it.path, it.sheet, it.table_name, it.options, replace=True)
+                except Exception as exc:  # noqa: BLE001
+                    QMessageBox.critical(self, "重新导入失败", str(exc))
+            self.refresh()
+            self.catalogChanged.emit()
+
+    def rename_table_dialog(self, tname: str) -> None:
+        new_name, ok = QInputDialog.getText(self, "重命名表", f"将表「{tname}」重命名为：", text=tname)
+        if not ok or not new_name.strip() or new_name.strip() == tname:
+            return
+        try:
+            self.engine.rename_table(tname, new_name.strip())
+            self.refresh()
+            self.catalogChanged.emit()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "重命名失败", str(exc))
+
+    def remove_table_dialog(self, tname: str) -> None:
+        src = self.engine.sources.get(tname.upper())
+        msg = f"确定从当前工作区移除表「{tname}」吗？（不会删除磁盘上的原 Excel 文件）"
+        if src and src.dirty:
+            msg = f"表「{tname}」在内存中有未保存的增删改修改！确定放弃修改并移除该表吗？"
+        if QMessageBox.question(self, "移除表", msg) != QMessageBox.Yes:
+            return
+        self.engine.remove_table(tname)
+        self.refresh()
+        self.catalogChanged.emit()
