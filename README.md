@@ -58,3 +58,9 @@ excelsql/
     ├── test_dialect.py          # Oracle 语法与函数单元测试
     └── test_engine_and_ui.py    # Excel 读写、写回备份、比对、10万行性能与无头 UI 集成测试
 ```
+
+---
+
+## 开源许可 (License)
+
+本项目基于 [Apache License 2.0](LICENSE) 开源发布。
