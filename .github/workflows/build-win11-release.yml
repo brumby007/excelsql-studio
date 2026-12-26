@@ -1,0 +1,76 @@
+name: Build & Release Windows 11 Offline Package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install duckdb sqlglot python-calamine pyarrow PySide6 xlsxwriter openpyxl pytest pyinstaller
+
+      - name: Generate application icons & run full test suite on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python build/make_icon.py
+          pytest -v
+
+      - name: Build offline Windows 11 portable bundle with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean build/pyinstaller_win11.spec
+          python -c "open(r'dist\ExcelSQL_Studio_Win11\内网离线版_使用说明.txt', 'w', encoding='utf-8-sig').write('ExcelSQL Studio — Windows 11 内网离线免安装绿色版\r\n\r\n1. 将整个 ExcelSQL_Studio_Win11 文件夹完整解压到内网电脑任意目录（无需联网、无需安装 Python 或任何依赖）。\r\n2. 直接双击 ExcelSQL_Studio.exe 即可启动软件！\r\n3. 首次打开可点击左上角「工作区 / 示例 -> 一键加载四表对账演示数据 (A/B/C/D)」立即体验。\r\n')"
+
+      - name: Smoke-test packaged ExcelSQL_Studio.exe on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $p = Start-Process -FilePath "dist\ExcelSQL_Studio_Win11\ExcelSQL_Studio.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            throw "Self-test failed with exit code $($p.ExitCode)"
+          }
+
+      - name: Create offline portable ZIP archive
+        run: |
+          Compress-Archive -Path "dist\ExcelSQL_Studio_Win11" -DestinationPath "dist\ExcelSQL_Studio_Win11_x64_Offline_Portable.zip" -Force
+
+      - name: Upload Windows 11 offline ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExcelSQL_Studio_Win11_x64_Offline_Portable
+          path: dist/ExcelSQL_Studio_Win11_x64_Offline_Portable.zip
+
+      - name: Publish GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "ExcelSQL Studio ${{ github.ref_name }} — Windows 11 内网离线免安装绿色版"
+          body: |
+            ### ExcelSQL Studio ${{ github.ref_name }}（Windows 11 64位 内网离线免安装绿色版）
+
+            - **零依赖、全程断网可用**：已将 Python 运行时、VC++ 运行库、DuckDB 数据库引擎、Calamine Excel 读取器、PyArrow、PySide6 界面组件全部打包内置。
+            - **使用方式**：下载下方 **`ExcelSQL_Studio_Win11_x64_Offline_Portable.zip`**，拷贝到内网电脑完整解压，直接双击 **`ExcelSQL_Studio.exe`** 即可运行。
+            - **核心特性**：
+              1. 深度兼容 Oracle SQL（`MINUS`、`UNION/INTERSECT`、`(+)` 外连接、各类 `JOIN`、`GROUP BY/ROLLUP/CUBE`、`ROWNUM`、`DUAL`、`CONNECT BY`、`PIVOT`、`NVL/NVL2/DECODE`、`SUBSTR/INSTR/LPAD/TRANSLATE`、`TO_CHAR/TO_DATE/TO_NUMBER`、`ADD_MONTHS/MONTHS_BETWEEN/TRUNC/ROUND`、`REGEXP_*`、`LISTAGG`、`MERGE INTO` 等）。
+              2. 可视化数据比对向导（支持多表汇总后比对、差异自动标红、一键导出多页彩色标注 Excel 比对报告）。
+              3. 增删改内存隔离保护，同时支持 **另存为新 Excel/CSV 文件** 与 **写回原文件（自动备份原文件并保留工作簿其他 Sheet）**。
+          files: dist/ExcelSQL_Studio_Win11_x64_Offline_Portable.zip

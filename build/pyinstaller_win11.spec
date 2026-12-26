@@ -1,5 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Optional PyInstaller spec if rebuilding from source on a Windows machine."""
+"""PyInstaller spec building a 100% self-contained offline Windows 11 x64 portable package."""
+from PyInstaller.utils.hooks import collect_submodules
+
+sqlglot_mods = collect_submodules("sqlglot")
 
 a = Analysis(
     ["../main.py"],
@@ -9,16 +12,15 @@ a = Analysis(
         ("../assets", "assets"),
         ("../docs", "docs"),
     ],
-    hiddenimports=[
+    hiddenimports=sqlglot_mods + [
         "duckdb",
-        "sqlglot",
-        "sqlglot.dialects.oracle",
-        "sqlglot.dialects.duckdb",
         "python_calamine",
         "pyarrow",
+        "pyarrow.compute",
         "pyarrow.parquet",
         "xlsxwriter",
         "openpyxl",
+        "et_xmlfile",
     ],
     hookspath=[],
     hooksconfig={},
@@ -47,5 +49,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="ExcelSQL_Studio",
+    name="ExcelSQL_Studio_Win11",
 )

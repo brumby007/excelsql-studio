@@ -22,6 +22,16 @@ def main() -> int:
     apply_theme(app)
 
     win = MainWindow()
+    if "--self-test" in sys.argv:
+        win.load_demo_dataset()
+        if win._worker is not None:
+            win._worker.wait(10000)
+        app.processEvents()
+        grid = win.result_area.current_result_grid()
+        assert grid is not None and grid.model.rowCount() == 6
+        win.close()
+        return 0
+
     win.show()
 
     # Optional CLI argument: open .esql workspace or import Excel files passed on command line
