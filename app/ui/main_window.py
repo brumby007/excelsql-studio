@@ -28,7 +28,7 @@ from .. import __version__
 from ..core.compare import CompareSpec
 from ..core.engine import Engine, EngineError, ExecResult, qi
 from ..core.exporter import SheetSpec, export_xlsx
-from ..core.loader import LoadOptions, SUPPORTED_EXT
+from ..core.loader import CSV_EXT, LoadOptions, SUPPORTED_EXT
 from ..core.workspace import Workspace, WorkspaceSource, decode_arrow_table, encode_arrow_table
 from .compare_wizard import CompareWizardDialog
 from .import_dialog import ImportDialog
@@ -227,7 +227,7 @@ class MainWindow(QMainWindow):
             if not local:
                 continue
             if local.lower().endswith(".esql"):
-                self._load_workspace_file(local)
+                self.open_workspace_file(local)
                 event.acceptProposedAction()
                 return
             if os.path.isdir(local):
@@ -444,10 +444,18 @@ class MainWindow(QMainWindow):
                 sub = self._save_tbl_menu.addMenu(f"{prefix}{ti.name}{mark}")
                 sub.addAction("💾 另存为新 Excel / CSV…", lambda t=ti.name: self.source_panel.save_table_as_new_file(t))
                 if ti.source:
-                    sub.addAction(
-                        "📝 写回原文件（自动备份原文件）",
-                        lambda t=ti.name: self.source_panel.write_back_to_source(t),
-                    )
+                    ext = os.path.splitext(ti.source.path)[1].lower()
+                    if ext in (".xlsx", ".xlsm") or ext in CSV_EXT:
+                        sub.addAction(
+                            "📝 写回原文件（自动备份原文件）",
+                            lambda t=ti.name: self.source_panel.write_back_to_source(t),
+                        )
+                    else:
+                        act_na = sub.addAction(f"📝 写回原文件不可用（{ext or '未知'} 格式请用“另存为”）")
+                        act_na.setEnabled(False)
+                        act_na.setToolTip(
+                            f"{ext or '该'} 格式不支持原地写回（仅支持 .xlsx / .xlsm / CSV），请使用“另存为新 Excel / CSV”"
+                        )
         self._save_tbl_menu.addSeparator()
         act_esc_save = self._save_tbl_menu.addAction("CSV 另存为时防公式注入 (= + - @ / 制表符 / 换行，含表头)")
         act_esc_save.setCheckable(True)
@@ -524,20 +532,32 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "保存工作区失败", str(exc))
 
-    def open_workspace(self) -> None:
+    def _confirm_workspace_discard(self) -> bool:
+        """Ask before replacing the current in-memory workspace when it has unsaved table edits."""
         dirty = [ti.name for ti in self.engine.tables() if ti.source and ti.source.dirty]
-        if dirty:
-            ans = QMessageBox.question(
-                self,
-                "有未保存的表修改",
-                "当前工作区中以下表在内存中有未写回原文件的修改：\n\n"
-                + "、".join(dirty)
-                + "\n\n打开新工作区将替换当前内存表。确定继续吗？",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if ans != QMessageBox.Yes:
-                return
+        if not dirty:
+            return True
+        ans = QMessageBox.question(
+            self,
+            "有未保存的表修改",
+            "当前工作区中以下表在内存中有未写回原文件的修改：\n\n"
+            + "、".join(dirty)
+            + "\n\n打开新工作区将替换当前内存表。确定继续吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return ans == QMessageBox.Yes
+
+    def open_workspace_file(self, path: str) -> bool:
+        """Open a specific .esql path (menu / drag-and-drop) with the same dirty confirmation."""
+        if not self._confirm_workspace_discard():
+            return False
+        self._load_workspace_file(path)
+        return True
+
+    def open_workspace(self) -> None:
+        if not self._confirm_workspace_discard():
+            return
         path, _ = QFileDialog.getOpenFileName(self, "打开工作区", "", "ExcelSQL 工作区 (*.esql)")
         if path:
             self._load_workspace_file(path)

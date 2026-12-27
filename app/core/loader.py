@@ -92,8 +92,9 @@ def normalize_identifier(name: str, fallback: str) -> str:
 def make_column_names(raw: list, normalize: bool) -> tuple[list[str], list[str]]:
     originals, names, seen = [], [], {}
     for i, v in enumerate(raw):
-        text = cell_to_text(v).strip().replace("\r", " ").replace("\n", " ")
-        originals.append(text)
+        raw_text = cell_to_text(v)
+        originals.append(raw_text)  # untouched header text (preserved on write-back)
+        text = raw_text.strip().replace("\r", " ").replace("\n", " ")
         name = normalize_identifier(text, f"COL_{i + 1}") if normalize else (text or f"COL_{i + 1}")
         base, k = name, 1
         while name.upper() in seen:
@@ -416,6 +417,19 @@ def read_excel_sheet(path: str, sheet: str, opts: LoadOptions) -> LoadedSheet:
 
 
 # --------------------------------------------------------------------------- csv
+def _decode_plausibility(text: str) -> tuple[int, int]:
+    """(suspicious control/NUL chars, negative delimiter hits) for scoring a candidate decoding."""
+    sample = text[:4096]
+    bad = 0
+    for ch in sample:
+        o = ord(ch)
+        if (o < 32 and ch not in "\t\r\n") or o == 0x7F or o == 0xFFFD:
+            bad += 1
+    first = sample.split("\n", 1)[0][:200]
+    delims = max(first.count(","), first.count("\t"), first.count(";"))
+    return bad, -delims
+
+
 def _decode_bytes(raw: bytes) -> tuple[str, str]:
     if raw.startswith(b"\xef\xbb\xbf"):
         try:
@@ -427,11 +441,35 @@ def _decode_bytes(raw: bytes) -> tuple[str, str]:
             return raw.decode("utf-16"), "utf-16"
         except UnicodeDecodeError:
             pass
-    for enc in ("utf-8", "gb18030", "utf-16"):
+    # BOM-less UTF-16: NUL bytes concentrated in one parity position (ASCII text encoded as UTF-16)
+    head = raw[:4096]
+    if b"\x00" in head and len(head) >= 4:
+        even_nuls = head[0::2].count(0)
+        odd_nuls = head[1::2].count(0)
+        if odd_nuls > 0 and odd_nuls >= even_nuls * 2:
+            try:
+                return raw.decode("utf-16-le"), "utf-16-le"
+            except UnicodeDecodeError:
+                pass
+        if even_nuls > 0 and even_nuls >= odd_nuls * 2:
+            try:
+                return raw.decode("utf-16-be"), "utf-16-be"
+            except UnicodeDecodeError:
+                pass
+    # No BOM / no NUL hint: score strict candidate decodings (covers BOM-less Chinese UTF-16 too,
+    # where every byte is valid UTF-8/gb18030 but decodes to control characters / junk).
+    candidates: list[tuple[tuple[int, int], int, str, str]] = []
+    for order, (enc, label) in enumerate(
+        (("utf-8", "utf-8"), ("gb18030", "gb18030"), ("utf-16-le", "utf-16-le"), ("utf-16-be", "utf-16-be"))
+    ):
         try:
-            return raw.decode(enc), enc
+            text = raw.decode(enc)
         except UnicodeDecodeError:
             continue
+        candidates.append((_decode_plausibility(text), order, enc, text))
+    if candidates:
+        best = min(candidates, key=lambda c: (c[0], c[1]))
+        return best[3], best[2]
     return raw.decode("latin-1"), "latin-1"
 
 
@@ -490,7 +528,7 @@ def cache_dir() -> str:
 
 def _cache_key(path: str, sheet: str, opts: LoadOptions) -> str:
     st = os.stat(path)
-    raw = f"v8|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
+    raw = f"v9|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 

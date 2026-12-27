@@ -1,0 +1,13 @@
+# Verified Windows build / test dependency lock for ExcelSQL Studio.
+# CI (.github/workflows/build-win11-release.yml) installs exactly these versions so the
+# offline package is reproducible. Upgrade deliberately via a dependency PR + full test run.
+duckdb==2.0.1
+sqlglot==30.41.0
+python-calamine==0.11.0
+pyarrow==27.0.0
+PySide6==6.12.1
+xlsxwriter==3.3.7
+openpyxl==3.1.5
+pillow==13.0.0
+pytest==9.2.0
+pyinstaller==6.22.3

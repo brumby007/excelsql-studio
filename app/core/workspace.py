@@ -71,18 +71,61 @@ class Workspace:
 
     @classmethod
     def load(cls, path: str) -> "Workspace":
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        """Parse and fully validate a workspace file before the caller mutates any UI/engine state."""
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"无法读取工作区文件：{exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("工作区文件格式无效：顶层必须是 JSON 对象")
+        version = data.get("version", 1)
+        if isinstance(version, bool) or not isinstance(version, int) or version > VERSION:
+            raise ValueError(f"工作区文件格式无效：不支持的文件版本 {version!r}")
+        mode = data.get("mode", "oracle")
+        if mode not in ("oracle", "duckdb"):
+            raise ValueError("工作区文件格式无效：mode 字段必须为 oracle 或 duckdb")
+        scripts = data.get("scripts", [])
+        if not isinstance(scripts, list) or not all(isinstance(x, dict) for x in scripts):
+            raise ValueError("工作区文件格式无效：scripts 字段必须为对象数组")
+        compares = data.get("compares", [])
+        if not isinstance(compares, list) or not all(isinstance(x, dict) for x in compares):
+            raise ValueError("工作区文件格式无效：compares 字段必须为对象数组")
+        derived_tables = data.get("derived_tables", [])
+        if not isinstance(derived_tables, list) or not all(isinstance(x, dict) for x in derived_tables):
+            raise ValueError("工作区文件格式无效：derived_tables 字段必须为对象数组")
+        dirty_overrides = data.get("dirty_overrides", {})
+        if not isinstance(dirty_overrides, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in dirty_overrides.items()
+        ):
+            raise ValueError("工作区文件格式无效：dirty_overrides 字段必须为字符串映射")
+        views = data.get("views", [])
+        if not isinstance(views, list) or not all(
+            isinstance(x, dict) and isinstance(x.get("name"), str) and isinstance(x.get("sql"), str)
+            for x in views
+        ):
+            raise ValueError("工作区文件格式无效：views 字段中的每一项都必须包含 name 与 sql 文本")
+        raw_sources = data.get("sources", [])
+        if not isinstance(raw_sources, list) or not all(
+            isinstance(s, dict)
+            and isinstance(s.get("path", ""), str)
+            and isinstance(s.get("sheet", ""), str)
+            and isinstance(s.get("name", ""), str)
+            and isinstance(s.get("options", {}), dict)
+            for s in raw_sources
+        ):
+            raise ValueError("工作区文件格式无效：sources 字段格式不正确")
+
         base = os.path.dirname(os.path.abspath(path))
         ws = cls(
-            mode=data.get("mode", "oracle"),
-            scripts=data.get("scripts", []),
-            compares=data.get("compares", []),
-            derived_tables=data.get("derived_tables", []),
-            dirty_overrides=data.get("dirty_overrides", {}),
-            views=data.get("views", []),
+            mode=mode,
+            scripts=scripts,
+            compares=compares,
+            derived_tables=derived_tables,
+            dirty_overrides=dirty_overrides,
+            views=views,
         )
-        for s in data.get("sources", []):
+        for s in raw_sources:
             p = s.get("path", "")
             if not os.path.exists(p) and s.get("relpath"):
                 cand = os.path.normpath(os.path.join(base, s["relpath"]))

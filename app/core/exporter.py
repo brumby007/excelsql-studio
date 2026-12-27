@@ -189,19 +189,32 @@ def write_csv(
 ) -> None:
     total = tbl.num_rows or 1
     done = 0
-    with open(path, "w", newline="", encoding=encoding, errors="replace") as f:
-        w = csv.writer(f, delimiter=delimiter)
-        for pre_row in (above or []):
-            w.writerow([_csv_val(v, escape_formulas=escape_formulas) for v in pre_row])
-        hdr_row = headers if headers is not None else tbl.column_names
-        w.writerow([_csv_val(h, escape_formulas=escape_formulas) for h in hdr_row])
-        for batch in tbl.to_batches(BATCH * 4):
-            cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
-            for r in range(batch.num_rows):
-                w.writerow([_csv_val(c[r], escape_formulas=escape_formulas) for c in cols])
-            done += batch.num_rows
-            if progress:
-                progress(done, total)
+    tmp = f"{path}.~tmp"
+    try:
+        with open(tmp, "w", newline="", encoding=encoding, errors="replace") as f:
+            w = csv.writer(f, delimiter=delimiter)
+            for pre_row in (above or []):
+                w.writerow([_csv_val(v, escape_formulas=escape_formulas) for v in pre_row])
+            hdr_row = headers if headers is not None else tbl.column_names
+            w.writerow([_csv_val(h, escape_formulas=escape_formulas) for h in hdr_row])
+            for batch in tbl.to_batches(BATCH * 4):
+                cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
+                for r in range(batch.num_rows):
+                    w.writerow([_csv_val(c[r], escape_formulas=escape_formulas) for c in cols])
+                done += batch.num_rows
+                if progress:
+                    progress(done, total)
+            f.flush()
+            os.fsync(f.fileno())
+        # Atomic replace: a failure while writing never truncates/corrupts the original CSV
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 FAST_WRITEBACK_THRESHOLD = 100_000

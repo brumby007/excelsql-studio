@@ -371,6 +371,11 @@ class SourcePanel(QWidget):
             nrows = 0
         ext = os.path.splitext(src.path)[1].lower()
         from ..core.loader import CSV_EXT
+        external_note = (
+            "\n\n⚠️ 检测到原文件在导入后被外部修改过，写回将覆盖目标工作表的外部改动（原文件已自动备份）。"
+            if src.file_changed()
+            else ""
+        )
         if ext in CSV_EXT:
             esc_state = (
                 "已开启（对 = + - @ 及制表符/换行开头的非数字格与表头/前导行加单引号）"
@@ -386,6 +391,7 @@ class SourcePanel(QWidget):
                 "\n\n说明：其他工作表、表头上方标题合并区、列宽及嵌入图片将保留；"
                 "目标数据区中的单元格将以计算后的纯数据值写回（数据区内合并单元格与隔行样式会按首行样式统一整理）。"
             )
+        detail_note = external_note + detail_note
         if ext in (".xlsx", ".xlsm") and nrows > FAST_WRITEBACK_THRESHOLD:
             single_xlsx = False
             if ext == ".xlsx":

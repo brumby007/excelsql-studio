@@ -118,3 +118,7 @@ ExcelSQL Studio 默认启用 **Oracle 兼容模式**，你平时在 PL/SQL Devel
    - 10 万行及以内（以及多 Sheet / `.xlsm` 工作簿）采用原地写回：其他 Sheet、表头上方合并标题、列宽、表头样式、图表、批注与嵌入图片均完整保留；数据区按纯数据重写（数据区内原有的合并单元格会取消合并，数据行样式按首行样式统一应用）。
    - 单 Sheet `.xlsx` 超过 10 万行时，界面确认框会提示启用常量内存高速流式写回（保留表头上方文字与全部数据，单元格样式重置为标准表格格式）。
 4. **DuckDB 原生模式**：工具栏可一键切换到 **DuckDB 原生模式**，直接使用 `SELECT * EXCLUDE(列)`、`GROUP BY ALL`、`QUALIFY` 等增强语法。
+5. **`ROWNUM` 分页语义**：`WHERE ROWNUM <= N`、`ROWNUM < N`、`ROWNUM = 1` 与 Oracle 行为一致；`ROWNUM > N`、`ROWNUM = N`（N > 1）、`ROWNUM BETWEEN M AND N` 被实现为**伪分页扩展**（按行号跳过前 N 行 / 取第 N 行），便于直接写分页查询，这一点与 Oracle 原生“返回 0 行”的语义不同，从 Oracle 迁移的 SQL 请注意。
+6. **无精度 `NUMBER` 的默认精度**：`CAST(x AS NUMBER)` / `NUMBER`（未写精度）默认映射为 `DECIMAL(38, 10)`，可精确保留 28 位整数与 10 位小数；超过 28 位的整数或超过 10 位的小数请显式写 `NUMBER(p, s)`。
+7. **`TIMESTAMP '...'` 字面量**：小数秒可省略（`TIMESTAMP '2024-01-02 12:00:00'` 与 `TIMESTAMP '2024-01-02 12:00:00.5'` 均支持），`TO_DATE` / `TO_TIMESTAMP` 带格式掩码时同样兼容省略小数秒的输入。
+8. **`DUAL` 写保护**：无论是否带引号或模式前缀（如 `"main"."DUAL"`、`main."DUAL"`），对内置 `DUAL` 表的 `CREATE / DROP / DELETE / TRUNCATE / INSERT / UPDATE / ALTER` 都会被拦截。

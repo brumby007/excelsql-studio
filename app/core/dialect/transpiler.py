@@ -750,8 +750,9 @@ def _rewrite_oracle_types(dt: exp.DataType) -> exp.DataType:
     if raw_kind in ("VARCHAR", "NVARCHAR", "CHAR", "NCHAR", "TEXT", "CLOB"):
         return exp.DataType.build("VARCHAR", dialect="duckdb")
     if raw_kind in ("DECIMAL", "NUMERIC", "DEC") and not dt.expressions:
-        # Unqualified Oracle `NUMBER` has arbitrary scale -> DOUBLE in DuckDB (DECIMAL without args defaults to (18,3))
-        return exp.DataType.build("DOUBLE", dialect="duckdb")
+        # Unqualified Oracle `NUMBER` has arbitrary precision/scale. DECIMAL(38, 10) keeps up to
+        # 28 integer digits exact (DECIMAL without args defaults to (18,3); DOUBLE loses >15 digits).
+        return exp.DataType.build("DECIMAL(38, 10)", dialect="duckdb")
     return dt
 
 

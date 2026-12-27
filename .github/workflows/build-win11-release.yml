@@ -23,10 +23,10 @@ jobs:
           architecture: "x64"
           cache: "pip"
 
-      - name: Install dependencies
+      - name: Install dependencies (locked versions)
         run: |
           python -m pip install --upgrade pip
-          pip install duckdb sqlglot python-calamine pyarrow PySide6 xlsxwriter openpyxl pillow pytest pyinstaller
+          pip install -r requirements-lock.txt
 
       - name: Generate application icons & run full test suite on Windows
         env:
@@ -49,9 +49,9 @@ jobs:
             throw "Self-test failed with exit code $($p.ExitCode)"
           }
 
-      - name: Create offline portable ZIP archive
+      - name: Create offline portable ZIP archive (UTF-8 filenames)
         run: |
-          Compress-Archive -Path "dist\ExcelSQL_Studio_Win11" -DestinationPath "dist\ExcelSQL_Studio_Win11_x64_Offline_Portable.zip" -Force
+          python build/make_zip.py dist\ExcelSQL_Studio_Win11 dist\ExcelSQL_Studio_Win11_x64_Offline_Portable.zip
 
       - name: Upload Windows 11 offline ZIP artifact
         uses: actions/upload-artifact@v4

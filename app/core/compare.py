@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field, asdict
+from decimal import Decimal, InvalidOperation
 
 import pyarrow as pa
 
@@ -14,10 +15,17 @@ STATUSES = ["不一致", "仅左表", "仅右表", "一致"]
 
 NUMERIC_PREFIX = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER",
                   "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL", "REAL", "NUMERIC")
+APPROX_PREFIX = ("FLOAT", "DOUBLE", "REAL")
 
 
 def is_numeric(t: str) -> bool:
     return t.upper().startswith(NUMERIC_PREFIX)
+
+
+def is_exact_numeric(t: str) -> bool:
+    """Integer / DECIMAL types: compare exactly without routing through DOUBLE."""
+    u = t.upper()
+    return u.startswith(NUMERIC_PREFIX) and not u.startswith(APPROX_PREFIX)
 
 
 def is_temporal(t: str) -> bool:
@@ -81,14 +89,25 @@ def source_sql(engine: Engine, text: str, is_sql: bool) -> str:
 
 def _key_expr(col: str, typ: str, spec: CompareSpec) -> str:
     c = col
-    if is_numeric(typ):
-        e = (f"CASE WHEN {c} = trunc({c}) AND abs({c}) < 1e18 THEN CAST(CAST({c} AS HUGEINT) AS VARCHAR) "
-             f"ELSE CAST(CAST({c} AS DOUBLE) AS VARCHAR) END")
-    elif typ.upper().startswith("DATE"):
+    tu = typ.upper()
+    if is_numeric(tu):
+        if tu.startswith(APPROX_PREFIX):
+            # Approximate floats: keep the historical integral normalization (so 1.0 matches 1)
+            e = (f"CASE WHEN {c} = trunc({c}) AND abs({c}) < 1e18 THEN CAST(CAST({c} AS HUGEINT) AS VARCHAR) "
+                 f"ELSE CAST({c} AS VARCHAR) END")
+        elif tu.startswith(("DECIMAL", "NUMERIC")):
+            # Exact decimals: never route through DOUBLE (20-digit integers would collide)
+            e = (f"CASE WHEN {c} = trunc({c}) THEN CAST(CAST({c} AS DECIMAL(38,0)) AS VARCHAR) "
+                 f"ELSE rtrim(CAST({c} AS VARCHAR), '0') END")
+        else:
+            # Integer types: exact string rendering
+            e = f"CAST({c} AS VARCHAR)"
+    elif tu.startswith("DATE"):
         e = f"strftime({c}, '%Y-%m-%d')"
-    elif typ.upper().startswith("TIMESTAMP"):
+    elif tu.startswith("TIMESTAMP"):
+        # Preserve microsecond precision; midnight timestamps still match DATE keys
         e = (f"CASE WHEN CAST({c} AS TIME) = TIME '00:00:00' THEN strftime({c}, '%Y-%m-%d') "
-             f"ELSE strftime({c}, '%Y-%m-%d %H:%M:%S') END")
+             f"ELSE strftime({c}, '%Y-%m-%d %H:%M:%S.%f') END")
     else:
         e = f"CAST({c} AS VARCHAR)"
         if spec.trim:
@@ -108,6 +127,48 @@ def _text_expr(col: str, typ: str, spec: CompareSpec) -> str:
     if spec.ignore_case:
         e = f"upper({e})"
     return f"NULLIF({e}, '')"
+
+
+def _tol_decimal_sql(tol: float) -> str | None:
+    """Exact DECIMAL literal for the tolerance so DECIMAL comparisons never go through DOUBLE."""
+    if tol <= 0:
+        return None
+    try:
+        d = Decimal(repr(float(tol)))
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite() or d <= 0:
+        return None
+    s = format(d, "f")
+    int_part, _, frac_part = s.partition(".")
+    int_digits = len(int_part.lstrip("0")) or 1
+    scale = len(frac_part)
+    if scale > 30 or int_digits + scale > 38:
+        return None
+    return f"CAST('{s}' AS DECIMAL(38, {max(scale, 1)}))"
+
+
+def _num_close(ln: str, rn: str, exact: bool, tol: float, tol_dec: str | None) -> str:
+    """SQL condition: two non-NULL numeric expressions are within tolerance."""
+    if exact and tol_dec is not None:
+        return f"(abs(({ln}) - ({rn})) <= {tol_dec})"
+    ld = f"CAST(({ln}) AS DOUBLE)"
+    rd = f"CAST(({rn}) AS DOUBLE)"
+    if exact:
+        # Exact types with an unrepresentable tolerance literal: still use DOUBLE distance
+        return f"(abs({ld} - {rd}) <= {tol!r})"
+    # Approximate floats: only a tiny relative epsilon (never a fixed absolute slack)
+    return f"(abs({ld} - {rd}) <= {tol!r} + 1e-12 * greatest(abs({ld}), abs({rd})))"
+
+
+def _num_eq(ln: str, rn: str, exact: bool, tol: float, tol_dec: str | None) -> str:
+    if tol <= 0:
+        return f"(({ln}) IS NOT DISTINCT FROM ({rn}))"
+    close = _num_close(ln, rn, exact, tol, tol_dec)
+    return (
+        f"((({ln}) IS NULL AND ({rn}) IS NULL) OR "
+        f"(({ln}) IS NOT NULL AND ({rn}) IS NOT NULL AND {close}))"
+    )
 
 
 def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
@@ -168,33 +229,64 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
     highlight: dict[str, str] = {}
     hidden: set[str] = set()
     tol = float(spec.tolerance or 0)
+    tol_dec = _tol_decimal_sql(tol)
     for i, (a, b) in enumerate(spec.values):
         la, lty = lt(a)
         rb, rty = rt(b)
         lc, rc = f"L.{qi(la)}", f"R.{qi(rb)}"
-        numeric = (is_numeric(lty) and is_numeric(rty)) or (is_numeric(lty) and not is_temporal(rty)) \
-            or (is_numeric(rty) and not is_temporal(lty))
+        l_num, r_num = is_numeric(lty), is_numeric(rty)
+        both_num = l_num and r_num
+        mixed_num = (l_num and not r_num and not is_temporal(rty)) \
+            or (r_num and not l_num and not is_temporal(lty))
         n_left = uniq(f"左_{la}")
         n_right = uniq(f"右_{rb}")
         out_cols.append(f"{lc} AS {qi(n_left)}")
         out_cols.append(f"{rc} AS {qi(n_right)}")
-        if numeric:
-            ln = lc if is_numeric(lty) else f"TRY_CAST(replace(trim(CAST({lc} AS VARCHAR)), ',', '') AS DOUBLE)"
-            rn = rc if is_numeric(rty) else f"TRY_CAST(replace(trim(CAST({rc} AS VARCHAR)), ',', '') AS DOUBLE)"
+        if both_num:
+            ln, rn = lc, rc
             if spec.null_as_zero:
                 ln, rn = f"COALESCE({ln}, 0)", f"COALESCE({rn}, 0)"
-            if tol > 0:
-                eq = (
-                    f"((({ln}) IS NULL AND ({rn}) IS NULL) OR "
-                    f"(({ln}) IS NOT NULL AND ({rn}) IS NOT NULL AND "
-                    f"abs(CAST({ln} AS DOUBLE) - CAST({rn} AS DOUBLE)) <= {tol!r} + 1e-9))"
-                )
+            exact = is_exact_numeric(lty) and is_exact_numeric(rty)
+            eq = _num_eq(ln, rn, exact, tol, tol_dec)
+            diff_expr = f"({ln}) - ({rn})"
+        elif mixed_num:
+            # One side numeric, the other text: only text that parses as a number is compared
+            # numerically; unparseable text is a real difference (never NULL-equals-NULL).
+            num_expr, text_expr, num_type = (lc, rc, lty) if l_num else (rc, lc, rty)
+            txt_raw = f"CAST({text_expr} AS VARCHAR)"
+            txt_blank = f"({text_expr} IS NULL OR trim({txt_raw}) = '')"
+            txt_dec = f"TRY_CAST(replace(trim({txt_raw}), ',', '') AS DECIMAL(38, 12))"
+            unparseable = f"(NOT {txt_blank} AND {txt_dec} IS NULL)"
+            if spec.null_as_zero:
+                num_eff = f"COALESCE({num_expr}, 0)"
+                txt_eff = f"CASE WHEN {txt_blank} THEN CAST(0 AS DECIMAL(38, 12)) ELSE {txt_dec} END"
             else:
-                eq = f"(({ln}) IS NOT DISTINCT FROM ({rn}))"
-            n_diff = uniq(f"差值_{la}")
-            out_cols.append(f"({ln}) - ({rn}) AS {qi(n_diff)}")
+                num_eff = num_expr
+                txt_eff = f"CASE WHEN {txt_blank} THEN NULL ELSE {txt_dec} END"
+            if is_exact_numeric(num_type):
+                num_cmp = f"CAST({num_eff} AS DECIMAL(38, 12))"
+                txt_cmp = txt_eff
+                exact = True
+            else:
+                num_cmp = f"CAST({num_eff} AS DOUBLE)"
+                txt_cmp = f"CAST({txt_eff} AS DOUBLE)"
+                exact = False
+            if tol <= 0:
+                close = f"(({num_cmp}) IS NOT DISTINCT FROM ({txt_cmp}))"
+            else:
+                close = _num_close(num_cmp, txt_cmp, exact, tol, tol_dec)
+            eq = (
+                f"(NOT {unparseable} AND "
+                f"((({num_eff}) IS NULL AND ({txt_eff}) IS NULL) OR "
+                f"(({num_eff}) IS NOT NULL AND ({txt_eff}) IS NOT NULL AND {close})))"
+            )
+            diff_expr = f"(CAST({num_eff} AS DOUBLE) - CAST({txt_eff} AS DOUBLE))"
         else:
             eq = f"({_text_expr(lc, lty, spec)} IS NOT DISTINCT FROM {_text_expr(rc, rty, spec)})"
+            diff_expr = None
+        if diff_expr is not None:
+            n_diff = uniq(f"差值_{la}")
+            out_cols.append(f"{diff_expr} AS {qi(n_diff)}")
         flag = f"__diff_{i}"
         out_cols.append(f"(L.__lp IS NOT NULL AND R.__rp IS NOT NULL AND NOT COALESCE({eq}, FALSE)) AS {qi(flag)}")
         highlight[n_left] = flag

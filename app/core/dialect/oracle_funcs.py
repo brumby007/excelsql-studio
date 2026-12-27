@@ -404,7 +404,11 @@ CREATE OR REPLACE MACRO ora_to_date(s) AS CAST(ora_parse_ts(s) AS DATE),
                         (s, strftime_fmt) AS (
     CASE
         WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL
-        ELSE CAST(strptime(trim(CAST(s AS VARCHAR)), strftime_fmt) AS DATE)
+        ELSE CAST(COALESCE(
+            try_strptime(trim(CAST(s AS VARCHAR)), strftime_fmt),
+            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '.%f', '')),
+            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '%f', ''))
+        ) AS DATE)
     END
 );
 
@@ -412,7 +416,11 @@ CREATE OR REPLACE MACRO ora_to_timestamp(s) AS ora_parse_ts(s),
                         (s, strftime_fmt) AS (
     CASE
         WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL
-        ELSE strptime(trim(CAST(s AS VARCHAR)), strftime_fmt)
+        ELSE COALESCE(
+            try_strptime(trim(CAST(s AS VARCHAR)), strftime_fmt),
+            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '.%f', '')),
+            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '%f', ''))
+        )
     END
 );
 

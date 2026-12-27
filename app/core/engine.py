@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 
 import duckdb
 import pyarrow as pa
+import sqlglot
+from sqlglot import exp
 
 from .dialect import TranspileError, install_oracle_functions, split_statements, to_duckdb
 from .loader import CSV_EXT, EXCEL_EXT, LoadError, LoadOptions, load_sheet
@@ -54,6 +56,60 @@ def _unquote_ident(tok: str) -> str:
     if t.startswith('"') and t.endswith('"') and len(t) >= 2:
         return t[1:-1].replace('""', '"')
     return t.split(".")[-1]
+
+
+def _parse_duck_ast(duck_sql: str):
+    """Parse a DuckDB statement with sqlglot; None when unsupported (callers fall back to regexes)."""
+    try:
+        ast = sqlglot.parse_one(duck_sql, read="duckdb")
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(ast, exp.Command):
+        return None
+    return ast
+
+
+def _unwrap_table_node(node):
+    while isinstance(node, exp.Schema):
+        node = node.this
+    return node if isinstance(node, exp.Table) else None
+
+
+def _ast_target_tables(ast) -> list[str]:
+    """Names of tables written/replaced/dropped by a DDL/DML statement.
+
+    AST based, so quoted identifiers and schema qualifiers (`"main"."DUAL"`, `main."T"`)
+    are normalized exactly like DuckDB does (no regex/string-splitting pitfalls)."""
+    if ast is None:
+        return []
+    if isinstance(ast, exp.Create):
+        kind = str(ast.args.get("kind") or "").upper()
+        if kind not in ("TABLE", "VIEW"):
+            return []
+        t = _unwrap_table_node(ast.this)
+        return [t.name] if t is not None else []
+    if isinstance(ast, exp.Drop):
+        return [t.name for t in (ast.args.get("tables") or []) if isinstance(t, exp.Table)]
+    if isinstance(ast, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Alter)):
+        t = _unwrap_table_node(ast.this)
+        return [t.name] if t is not None else []
+    if isinstance(ast, exp.TruncateTable):
+        return [t.name for t in (ast.expressions or []) if isinstance(t, exp.Table)]
+    return []
+
+
+def _ast_rename_target(ast) -> tuple[str, str] | None:
+    """Return (old, new) for a plain `ALTER TABLE old RENAME TO new` statement."""
+    if not isinstance(ast, exp.Alter):
+        return None
+    actions = ast.args.get("actions") or []
+    if len(actions) != 1 or not isinstance(actions[0], exp.AlterRename):
+        return None
+    old_t = _unwrap_table_node(ast.this)
+    new_t = _unwrap_table_node(actions[0].this)
+    if old_t is None or new_t is None:
+        return None
+    return old_t.name, new_t.name
 
 
 @dataclass
@@ -480,13 +536,21 @@ class Engine:
         except TranspileError as e:
             raise EngineError(str(e), getattr(e, "line", None), getattr(e, "col", None)) from e
 
-        # Protect reserved DUAL table against user DDL/DML
-        m_dual = _TARGET_DUAL_RE.match(duck_sql)
-        if m_dual and _unquote_ident(m_dual.group(1)).upper() in RESERVED_TABLES:
-            raise EngineError("不能修改、删除或覆盖内置系统表 DUAL。")
-        m_ren_dual = _RENAME_TBL_RE.match(duck_sql)
-        if m_ren_dual and _unquote_ident(m_ren_dual.group(2)).upper() in RESERVED_TABLES:
-            raise EngineError("不能将表重命名为系统保留名 DUAL。")
+        # Protect reserved DUAL table against user DDL/DML (AST based: handles quoting & schema qualifiers)
+        ast = _parse_duck_ast(duck_sql)
+        if ast is not None:
+            if any(name.strip().upper() in RESERVED_TABLES for name in _ast_target_tables(ast)):
+                raise EngineError("不能修改、删除或覆盖内置系统表 DUAL。")
+            ren_target = _ast_rename_target(ast)
+            if ren_target and ren_target[1].strip().upper() in RESERVED_TABLES:
+                raise EngineError("不能将表重命名为系统保留名 DUAL。")
+        else:
+            m_dual = _TARGET_DUAL_RE.match(duck_sql)
+            if m_dual and _unquote_ident(m_dual.group(1)).upper() in RESERVED_TABLES:
+                raise EngineError("不能修改、删除或覆盖内置系统表 DUAL。")
+            m_ren_dual = _RENAME_TBL_RE.match(duck_sql)
+            if m_ren_dual and _unquote_ident(m_ren_dual.group(2)).upper() in RESERVED_TABLES:
+                raise EngineError("不能将表重命名为系统保留名 DUAL。")
 
         t0 = time.perf_counter()
         with self.lock:
@@ -514,9 +578,10 @@ class Engine:
                         elapsed=time.perf_counter() - t0,
                     )
                 is_replace_ddl = kind == "CREATE" and bool(_REPLACE_DDL_RE.match(duck_sql))
+                is_rename = _ast_rename_target(ast) is not None or bool(_RENAME_TBL_RE.match(duck_sql))
                 check_drop_views = (
                     (kind in ("DROP", "ALTER") or is_replace_ddl)
-                    and not _RENAME_TBL_RE.match(duck_sql)
+                    and not is_rename
                     and bool(self.user_views())
                 )
                 broken_before = set(self._broken_views()) if check_drop_views else None
@@ -528,7 +593,7 @@ class Engine:
                 elif res is not None and res.description:
                     res.fetchall()
                 self.last_view_sync_warnings = []
-                self._sync_catalog_and_dirty(kind, duck_sql)
+                self._sync_catalog_and_dirty(kind, duck_sql, ast)
                 if broken_before is not None and not self.last_view_sync_warnings:
                     self.last_view_sync_warnings = [
                         v for v in self._broken_views() if v not in broken_before
@@ -566,7 +631,12 @@ class Engine:
         except Exception:  # noqa: BLE001
             pass
 
-    def _sync_catalog_and_dirty(self, kind: str, duck_sql: str) -> None:
+    def _sync_catalog_and_dirty(self, kind: str, duck_sql: str, ast=None) -> None:
+        if ast is not None:
+            self._sync_from_ast(kind, ast)
+            return
+
+        # Fallback for statements sqlglot cannot parse: legacy regex path
         # 1. ALTER TABLE <old> RENAME TO <new>: migrate source binding and dependent views (M6, 4.5)
         m_ren = _RENAME_TBL_RE.match(duck_sql)
         if m_ren:
@@ -618,6 +688,42 @@ class Engine:
             src = self.sources.get(name.upper())
             if src:
                 src.dirty = True
+
+    def _sync_from_ast(self, kind: str, ast) -> None:
+        """Catalog/dirty bookkeeping from the sqlglot AST (quote- and schema-qualifier safe)."""
+        ren = _ast_rename_target(ast)
+        if ren:
+            old_name, new_name = ren
+            src = self.sources.pop(old_name.upper(), None)
+            if src:
+                src.name = new_name
+                self.sources[new_name.upper()] = src
+            self._rewrite_views_for_renamed_table(old_name, new_name)
+            return
+
+        targets = _ast_target_tables(ast)
+        if not targets:
+            return
+
+        if kind == "DROP":
+            # DROP VIEW removes a view, not a source binding
+            if str(ast.args.get("kind") or "").upper() == "TABLE":
+                for name in targets:
+                    self.sources.pop(name.upper(), None)
+            return
+
+        if kind == "CREATE":
+            for name in targets:
+                src = self.sources.get(name.upper())
+                if src:
+                    src.dirty = True
+            return
+
+        if kind in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO", "ALTER"):
+            for name in targets:
+                src = self.sources.get(name.upper())
+                if src:
+                    src.dirty = True
 
     def query_arrow(self, sql_duck: str) -> pa.Table:
         with self.lock:

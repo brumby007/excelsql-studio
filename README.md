@@ -32,7 +32,7 @@
 ## 目录结构
 
 ```text
-excelsql/
+excelsql-studio/
 ├── main.py                      # 程序入口（Win11 High-DPI 适配）
 ├── app/
 │   ├── core/
@@ -65,7 +65,9 @@ excelsql/
     ├── test_qa_round2.py        # 第二轮复测报告（R1-R9 / L4）回归用例套件
     ├── test_qa_round3.py        # 第三轮复测报告（4.1-4.6 边界与保护）回归用例套件
     ├── test_qa_round4.py        # 第四轮复测报告（模板命名空列、main.视图、CTE遮蔽与LF转义）回归套件
-    └── test_qa_round5.py        # 第五轮复测报告（DROP 依赖视图告警、命名空列开关与文案空格）回归套件
+    ├── test_qa_round5.py        # 第五轮复测报告（DROP 依赖视图告警、命名空列开关与文案空格）回归套件
+    ├── test_qa_round6.py        # 第六轮复测报告（替换式改表视图失效告警、UI 重载/重配置弹窗）回归套件
+    └── test_qa_round7.py        # 第七轮独立测试报告（DUAL 保护、比对精度、工作区原子加载等 D-01~D-13）回归套件
 ```
 
 ---
