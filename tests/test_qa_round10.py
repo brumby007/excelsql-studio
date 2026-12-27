@@ -3,9 +3,8 @@
 
 S-01: with a positive tolerance, opposite-signed values near +-1e38 were scaled to
       38-digit HUGEINT and subtracted directly, overflowing INT128 and aborting the
-      whole comparison query. The distance check is now sign-aware: same-sign values
-      subtract normally, opposite-sign distances are rearranged into sums that stay
-      inside the HUGEINT range.
+      whole comparison query. v1.0.10 made the distance check sign-aware; since v1.0.11
+      the positive-tolerance path uses arbitrary-precision BIGNUM arithmetic instead.
 S-02: generated helper columns were named __h_<idx>_<tag>; when a user column happened
       to use the same name, DuckDB renamed the generated one and later nesting layers
       bound the user's column instead (wrong results or Binder/Conversion errors).

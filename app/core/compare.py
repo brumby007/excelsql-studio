@@ -360,11 +360,11 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
             #     normalised) must match character for character; when both sides are
             #     canonical and differ the values differ, regardless of tolerance.
             #   * Tolerance: both canonical strings are scaled by 10^S (S = max fractional
-            #     digits) into exact integers that fit HUGEINT (<= 38 digits) and compared
-            #     with floor(tol * 10^S) using pure integer arithmetic. The scale adapts to
-            #     the data, so wide decimals (e.g. 25 integer digits) never overflow and
-            #     never silently fall back to DOUBLE.
-            #   * DOUBLE is only the last resort for non-decimal text or >38-digit values.
+            #     digits) into exact arbitrary-precision integers (DuckDB BIGNUM) and
+            #     compared with floor(tol * 10^S) using pure integer arithmetic. There is
+            #     no 38-digit width limit and no overflow, so wide values (e.g. 17 integer
+            #     digits with 22 fractional digits) stay exact and never fall back to DOUBLE.
+            #   * DOUBLE is only the last resort for non-decimal text (e.g. NaN/Infinity).
             # Per-row parsing helpers are extra columns in the L/R CTEs, computed once.
             num_col = la if l_num else rb
             text_col = rb if l_num else la
@@ -423,35 +423,24 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
                 both_canon = f"({n_canon_o} IS NOT NULL AND {t_ceff_o} IS NOT NULL)"
                 both_same = f"({both_canon} AND {n_canon_o} = {t_ceff_o})"
                 scale = f"greatest({n_fl_o}, {t_fl_o})"
-                # Scaled integers may use up to 38 digits. Same-sign subtraction always
-                # fits HUGEINT; opposite-sign values can reach ~2e38 (over the 1.70e38
-                # limit), so the distance check below never subtracts them directly.
-                scale_ok = (f"(length({n_dg_o}) + ({scale} - {n_fl_o}) <= 38 "
-                            f"AND length({t_dg_o}) + ({scale} - {t_fl_o}) <= 38)")
 
-                def _scaled(canon: str, dg: str, fl: str) -> str:
+                def _scaled_big(canon: str, dg: str, fl: str) -> str:
                     digits = f"{dg} || repeat('0', {scale} - {fl})"
-                    return (f"(CASE WHEN left({canon}, 1) = '-' THEN -CAST({digits} AS HUGEINT) "
-                            f"ELSE CAST({digits} AS HUGEINT) END)")
+                    return (f"(CASE WHEN left({canon}, 1) = '-' THEN -CAST({digits} AS BIGNUM) "
+                            f"ELSE CAST({digits} AS BIGNUM) END)")
 
                 if tol > 0:
                     dbl_close = f"(abs(({n_dbl_o}) - ({t_dbl_eff})) <= {tol!r})"
                     kstr = _tol_floor_sql(tol, scale)
-                    k = f"CAST({kstr} AS HUGEINT)"
-                    n_sc = _scaled(n_canon_o, n_dg_o, n_fl_o)
-                    t_sc = _scaled(t_ceff_o, t_dg_o, t_fl_o)
-                    exact_ok = f"({both_canon} AND {scale_ok})"
-                    # Same-sign subtraction never overflows HUGEINT; opposite-sign distances
-                    # (|a| + |b|, up to ~2e38) are checked by rearranging into sums that stay
-                    # inside the 38-digit range instead of subtracting the two values.
-                    exact_cmp = (
-                        f"(CASE WHEN length({kstr}) >= 39 THEN TRUE "
-                        f"WHEN ({n_sc} >= 0) = ({t_sc} >= 0) "
-                        f"THEN abs(({n_sc}) - ({t_sc})) <= {k} "
-                        f"WHEN {n_sc} >= 0 THEN (({n_sc}) <= {k} AND -({t_sc}) <= {k} - ({n_sc})) "
-                        f"ELSE (-({n_sc}) <= {k} AND ({t_sc}) <= {k} + ({n_sc})) END)")
+                    k_big = f"CAST({kstr} AS BIGNUM)"
+                    n_big = _scaled_big(n_canon_o, n_dg_o, n_fl_o)
+                    t_big = _scaled_big(t_ceff_o, t_dg_o, t_fl_o)
+                    diff = f"(({n_big}) - ({t_big}))"
+                    # BIGNUM arithmetic is exact and unbounded: -k <= n - t <= k covers both
+                    # same-sign and opposite-sign distances without overflow or a width cap.
+                    big_close = f"({diff} <= {k_big} AND -({diff}) <= {k_big})"
                     close = (f"(CASE WHEN {both_same} THEN TRUE "
-                             f"WHEN {exact_ok} THEN {exact_cmp} "
+                             f"WHEN {both_canon} THEN {big_close} "
                              f"ELSE {dbl_close} END)")
                 else:
                     dbl_close = f"(({n_dbl_o}) IS NOT DISTINCT FROM ({t_dbl_eff}))"

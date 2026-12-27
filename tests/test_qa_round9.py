@@ -8,7 +8,7 @@ R-01: mixed numeric/text comparison rounded scientific-notation text through
 R-02: wide decimals (more than 20 integer digits) could not fit DECIMAL(38, 18); with a
       positive tolerance they silently fell back to DOUBLE and lost unit differences.
       Tolerance comparison now scales both sides to a common power of ten using exact
-      38-digit integer arithmetic.
+      integer arithmetic (arbitrary-precision BIGNUM since v1.0.11).
 Also covers: single-argument TO_DATE / TO_TIMESTAMP now reject invalid non-empty text
 instead of silently returning NULL.
 """
