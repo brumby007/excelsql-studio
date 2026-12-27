@@ -105,8 +105,21 @@ class ImportDialog(QDialog):
 
         self.chk_ignore_trailing = QCheckBox("忽略表头右侧无名残留列")
         self.chk_ignore_trailing.setChecked(opts.ignore_nameless_trailing_cols)
-        self.chk_ignore_trailing.toggled.connect(self._refresh_preview)
+        self.chk_ignore_trailing.setToolTip(
+            "自动忽略表头右侧无表头文字的零星残留格，以及表下方隔着空行的孤立单格备注"
+        )
+        self.chk_ignore_trailing.toggled.connect(self._on_ignore_trailing_toggled)
         row2.addWidget(self.chk_ignore_trailing)
+
+        self.chk_keep_named_empty = QCheckBox("保留隔空列的命名空列")
+        self.chk_keep_named_empty.setChecked(opts.preserve_named_empty_cols)
+        self.chk_keep_named_empty.setEnabled(opts.ignore_nameless_trailing_cols)
+        self.chk_keep_named_empty.setToolTip(
+            "默认开启：带表头文字的列一律保留（如模板预留但尚未填数据的‘备注’列，绝不删表头）；\n"
+            "若老台账在表头行右侧隔着空列写有游离说明文字且整列无数据，取消勾选即可自动忽略"
+        )
+        self.chk_keep_named_empty.toggled.connect(self._refresh_preview)
+        row2.addWidget(self.chk_keep_named_empty)
         row2.addStretch(1)
         form.addRow(row2)
         root.addWidget(opt_box)
@@ -163,6 +176,10 @@ class ImportDialog(QDialog):
             self.sheet_table.selectRow(0)
             self._refresh_preview()
 
+    def _on_ignore_trailing_toggled(self, checked: bool) -> None:
+        self.chk_keep_named_empty.setEnabled(checked)
+        self._refresh_preview()
+
     def _populate(self, paths: list[str], preset_sheet: str | None, preset_table_name: str | None) -> None:
         for p in paths:
             try:
@@ -210,6 +227,7 @@ class ImportDialog(QDialog):
             trim=self.chk_trim.isChecked(),
             skip_empty_rows=self.chk_skip_empty.isChecked(),
             ignore_nameless_trailing_cols=self.chk_ignore_trailing.isChecked(),
+            preserve_named_empty_cols=self.chk_keep_named_empty.isChecked(),
         )
 
     def _refresh_preview(self) -> None:

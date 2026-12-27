@@ -552,6 +552,7 @@ class MainWindow(QMainWindow):
             self.engine.remove_view(vname)
         for t in list(self.engine.table_names()):
             self.engine.remove_table(t)
+        self.engine.last_view_sync_warnings = []
         missing: list[str] = []
         for s in ws.sources:
             if not os.path.exists(s.path):

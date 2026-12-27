@@ -207,12 +207,27 @@ class Engine:
         src = self.sources[name.upper()]
         return self.add_source(src.path, src.sheet, src.name, src.options, replace=True)
 
+    def _broken_views(self) -> list[str]:
+        """Return names of user views that currently fail metadata binding (e.g. dropped base table/column)."""
+        bad: list[str] = []
+        with self.lock:
+            for vname, _ in self.user_views():
+                try:
+                    self.con.execute(f"DESCRIBE SELECT * FROM {qi(vname)}").fetchall()
+                except Exception:  # noqa: BLE001
+                    bad.append(vname)
+        return bad
+
     def remove_table(self, name: str) -> None:
         if name.strip().upper() in RESERVED_TABLES:
             raise EngineError("不能移除系统保留虚拟表 DUAL。")
         with self.lock:
+            broken_before = set(self._broken_views()) if self.user_views() else set()
             self.con.execute(f"DROP TABLE IF EXISTS {qi(name)}")
             self.sources.pop(name.upper(), None)
+            self.last_view_sync_warnings = (
+                [v for v in self._broken_views() if v not in broken_before] if self.user_views() else []
+            )
 
     def _rewrite_views_for_renamed_table(self, old_name: str, new_name: str) -> list[str]:
         """Automatically update user views referencing `old_name` (including `main.<old_name>` and
@@ -405,7 +420,11 @@ class Engine:
         if name.strip().upper() in RESERVED_TABLES:
             raise EngineError("不能移除系统保留虚拟表 DUAL。")
         with self.lock:
+            broken_before = set(self._broken_views()) if self.user_views() else set()
             self.con.execute(f"DROP VIEW IF EXISTS {qi(name)}")
+            self.last_view_sync_warnings = (
+                [v for v in self._broken_views() if v not in broken_before] if self.user_views() else []
+            )
 
     def row_count(self, name: str) -> int:
         with self.lock:
@@ -478,6 +497,12 @@ class Engine:
                         count=tbl.num_rows,
                         elapsed=time.perf_counter() - t0,
                     )
+                check_drop_views = (
+                    kind in ("DROP", "ALTER")
+                    and not _RENAME_TBL_RE.match(duck_sql)
+                    and bool(self.user_views())
+                )
+                broken_before = set(self._broken_views()) if check_drop_views else None
                 res = self.con.execute(last_st)
                 count = None
                 if res is not None and res.description and res.description[0][0] == "Count":
@@ -487,10 +512,15 @@ class Engine:
                     res.fetchall()
                 self.last_view_sync_warnings = []
                 self._sync_catalog_and_dirty(kind, duck_sql)
+                if broken_before is not None and not self.last_view_sync_warnings:
+                    self.last_view_sync_warnings = [
+                        v for v in self._broken_views() if v not in broken_before
+                    ]
                 msg = _kind_message(kind, count)
                 if self.last_view_sync_warnings:
+                    reason = "因引用对象已删除而失效" if kind == "DROP" else "未能自动更新"
                     msg += (
-                        f"（提示：有 {len(self.last_view_sync_warnings)} 个依赖视图未能自动更新："
+                        f"（提示：有 {len(self.last_view_sync_warnings)} 个依赖视图{reason}："
                         + "、".join(self.last_view_sync_warnings)
                         + "）"
                     )

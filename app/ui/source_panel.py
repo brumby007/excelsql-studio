@@ -410,7 +410,7 @@ class SourcePanel(QWidget):
                 stray_parts.append(f"{src.ignored_trailing_cols} 列右侧无名残留")
             if src.ignored_stray_rows:
                 stray_parts.append(f"{src.ignored_stray_rows} 行尾部孤立残留")
-            detail_note += f"\n提示：导入时曾自动忽略{'、'.join(stray_parts)}，写回后原工作表中这些表外残留格将被一并清理。"
+            detail_note += f"\n提示：导入时曾自动忽略 {'、'.join(stray_parts)}，写回后原工作表中这些表外残留格将被一并清理。"
 
         ans = QMessageBox.question(
             self,
@@ -502,6 +502,13 @@ class SourcePanel(QWidget):
         self.engine.remove_table(tname)
         self.refresh()
         self.catalogChanged.emit()
+        if self.engine.last_view_sync_warnings:
+            QMessageBox.warning(
+                self,
+                "依赖视图失效提示",
+                f"已移除表「{tname}」，以下 {len(self.engine.last_view_sync_warnings)} 个依赖它的视图当前已失效（重新导入同名表后可恢复）：\n"
+                + "、".join(self.engine.last_view_sync_warnings),
+            )
 
     def remove_view_dialog(self, vname: str) -> None:
         if QMessageBox.question(self, "删除视图", f"确定删除视图「{vname}」吗？") != QMessageBox.Yes:
@@ -509,3 +516,10 @@ class SourcePanel(QWidget):
         self.engine.remove_view(vname)
         self.refresh()
         self.catalogChanged.emit()
+        if self.engine.last_view_sync_warnings:
+            QMessageBox.warning(
+                self,
+                "依赖视图失效提示",
+                f"已删除视图「{vname}」，以下 {len(self.engine.last_view_sync_warnings)} 个依赖它的下游视图当前已失效：\n"
+                + "、".join(self.engine.last_view_sync_warnings),
+            )

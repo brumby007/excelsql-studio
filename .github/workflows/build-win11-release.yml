@@ -38,7 +38,7 @@ jobs:
       - name: Build offline Windows 11 portable bundle with PyInstaller
         run: |
           pyinstaller --noconfirm --clean build/pyinstaller_win11.spec
-          python -c "open(r'dist\ExcelSQL_Studio_Win11\内网离线版_使用说明.txt', 'w', encoding='utf-8-sig').write('ExcelSQL Studio — Windows 11 内网离线免安装绿色版\r\n\r\n1. 将整个 ExcelSQL_Studio_Win11 文件夹完整解压到内网电脑任意目录（无需联网、无需安装 Python 或任何依赖）。\r\n2. 直接双击 ExcelSQL_Studio.exe 即可启动软件！\r\n3. 首次打开可点击左上角「工作区 / 示例 -> 一键加载四表对账演示数据 (A/B/C/D)」立即体验。\r\n')"
+          python -c "from app import __version__; open(r'dist\ExcelSQL_Studio_Win11\内网离线版_使用说明.txt', 'w', encoding='utf-8-sig').write(f'ExcelSQL Studio v{__version__} — Windows 11 内网离线免安装绿色版\r\n\r\n1. 将整个 ExcelSQL_Studio_Win11 文件夹完整解压到内网电脑任意目录（无需联网、无需安装 Python 或任何依赖）。\r\n2. 直接双击 ExcelSQL_Studio.exe 即可启动软件！\r\n3. 首次打开可点击左上角「工作区 / 示例 -> 一键加载四表对账演示数据 (A/B/C/D)」立即体验。\r\n')"
 
       - name: Smoke-test packaged ExcelSQL_Studio.exe on Windows
         env:

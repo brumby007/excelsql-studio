@@ -38,13 +38,14 @@ class LoadOptions:
     empty_as_null: bool = True     # Oracle semantics: '' is NULL
     trim: bool = True              # trim leading/trailing blanks of text cells
     skip_empty_rows: bool = True   # skip completely blank rows inside data area
-    ignore_nameless_trailing_cols: bool = True  # ignore stray cells to the right of the last named header
+    ignore_nameless_trailing_cols: bool = True  # ignore stray cells to the right of the table
+    preserve_named_empty_cols: bool = True      # keep columns with header text even after blank separator cols
 
     def key(self) -> str:
         return (
             f"{self.header_row}|{self.type_mode}|{self.normalize_names}|"
             f"{self.empty_as_null}|{self.trim}|{self.skip_empty_rows}|"
-            f"{self.ignore_nameless_trailing_cols}"
+            f"{self.ignore_nameless_trailing_cols}|{self.preserve_named_empty_cols}"
         )
 
     @classmethod
@@ -231,19 +232,27 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
         non_empty_width = width
 
         if opts.ignore_nameless_trailing_cols and any(has_hdr[:width]):
-            # 1) Nameless stray cells separated from the main table by >=1 completely empty column:
-            #    NEVER drop columns that have an explicit header text (`has_hdr[c] == True`)! (Round-4 4.1)
+            # 1) Stray columns separated from the main table by >=1 completely empty column:
+            #    By default (`preserve_named_empty_cols=True`), columns with header text are always kept;
+            #    when `preserve_named_empty_cols=False`, isolated empty named headers after a gap are also stripped.
             for g in range(1, width):
                 if not has_hdr[g] and col_non_blank[g] == 0:
-                    if all(
-                        not has_hdr[c] and col_non_blank[c] <= 2
-                        for c in range(g + 1, width)
-                    ):
+                    if opts.preserve_named_empty_cols:
+                        can_cut = all(
+                            not has_hdr[c] and col_non_blank[c] <= 2
+                            for c in range(g + 1, width)
+                        )
+                    else:
+                        can_cut = all(
+                            (col_non_blank[c] == 0) or (not has_hdr[c] and col_non_blank[c] <= 2)
+                            for c in range(g + 1, width)
+                        )
+                    if can_cut:
                         main_n = sum(
                             1 for r in data if any(c0 < len(r) and not _is_blank(r[c0]) for c0 in range(g))
                         )
                         if not any(
-                            main_n >= 2 and col_non_blank[c] >= 2 and col_non_blank[c] * 2 >= main_n
+                            (not has_hdr[c]) and main_n >= 2 and col_non_blank[c] >= 2 and col_non_blank[c] * 2 >= main_n
                             for c in range(g + 1, width)
                         ):
                             width = g
@@ -481,7 +490,7 @@ def cache_dir() -> str:
 
 def _cache_key(path: str, sheet: str, opts: LoadOptions) -> str:
     st = os.stat(path)
-    raw = f"v7|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
+    raw = f"v8|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
