@@ -127,6 +127,11 @@ _TRUNCATE_TBL_RE = re.compile(
     r'^\s*truncate(?:\s+table)?\s+("(?:[^"]|"")+"|[^\s(;]+)',
     re.IGNORECASE,
 )
+# CREATE OR REPLACE ... can silently change a table/view shape and break dependent user views
+_REPLACE_DDL_RE = re.compile(
+    r"^\s*create\s+or\s+replace\b",
+    re.IGNORECASE,
+)
 _TARGET_DUAL_RE = re.compile(
     r'^\s*(?:create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:table|view)(?:\s+if\s+not\s+exists)?|'
     r'drop\s+(?:table|view)(?:\s+if\s+exists)?|'
@@ -197,11 +202,14 @@ class Engine:
         if name.strip().upper() in RESERVED_TABLES:
             raise EngineError(f"不能覆盖系统保留表 {name}。")
         with self.lock:
+            broken_before = self._snapshot_broken_views()
             self.con.register("__load_tmp", tbl)
             try:
                 self.con.execute(f"CREATE OR REPLACE TABLE {qi(name)} AS SELECT * FROM __load_tmp")
             finally:
                 self.con.unregister("__load_tmp")
+            # Replacing an imported/reloaded source with a different column layout may break views
+            self.last_view_sync_warnings = self._newly_broken_views(broken_before)
 
     def reload_source(self, name: str) -> SourceInfo:
         src = self.sources[name.upper()]
@@ -218,16 +226,26 @@ class Engine:
                     bad.append(vname)
         return bad
 
+    def _snapshot_broken_views(self) -> set[str] | None:
+        """Snapshot currently broken user views (None when there are no user views to check)."""
+        if not self.user_views():
+            return None
+        return set(self._broken_views())
+
+    def _newly_broken_views(self, broken_before: set[str] | None) -> list[str]:
+        """Views that became broken since the snapshot (preserves user_views() ordering)."""
+        if broken_before is None:
+            return []
+        return [v for v in self._broken_views() if v not in broken_before]
+
     def remove_table(self, name: str) -> None:
         if name.strip().upper() in RESERVED_TABLES:
             raise EngineError("不能移除系统保留虚拟表 DUAL。")
         with self.lock:
-            broken_before = set(self._broken_views()) if self.user_views() else set()
+            broken_before = self._snapshot_broken_views()
             self.con.execute(f"DROP TABLE IF EXISTS {qi(name)}")
             self.sources.pop(name.upper(), None)
-            self.last_view_sync_warnings = (
-                [v for v in self._broken_views() if v not in broken_before] if self.user_views() else []
-            )
+            self.last_view_sync_warnings = self._newly_broken_views(broken_before)
 
     def _rewrite_views_for_renamed_table(self, old_name: str, new_name: str) -> list[str]:
         """Automatically update user views referencing `old_name` (including `main.<old_name>` and
@@ -420,11 +438,9 @@ class Engine:
         if name.strip().upper() in RESERVED_TABLES:
             raise EngineError("不能移除系统保留虚拟表 DUAL。")
         with self.lock:
-            broken_before = set(self._broken_views()) if self.user_views() else set()
+            broken_before = self._snapshot_broken_views()
             self.con.execute(f"DROP VIEW IF EXISTS {qi(name)}")
-            self.last_view_sync_warnings = (
-                [v for v in self._broken_views() if v not in broken_before] if self.user_views() else []
-            )
+            self.last_view_sync_warnings = self._newly_broken_views(broken_before)
 
     def row_count(self, name: str) -> int:
         with self.lock:
@@ -497,8 +513,9 @@ class Engine:
                         count=tbl.num_rows,
                         elapsed=time.perf_counter() - t0,
                     )
+                is_replace_ddl = kind == "CREATE" and bool(_REPLACE_DDL_RE.match(duck_sql))
                 check_drop_views = (
-                    kind in ("DROP", "ALTER")
+                    (kind in ("DROP", "ALTER") or is_replace_ddl)
                     and not _RENAME_TBL_RE.match(duck_sql)
                     and bool(self.user_views())
                 )
@@ -518,7 +535,12 @@ class Engine:
                     ]
                 msg = _kind_message(kind, count)
                 if self.last_view_sync_warnings:
-                    reason = "因引用对象已删除而失效" if kind == "DROP" else "未能自动更新"
+                    if kind == "DROP":
+                        reason = "因引用对象已删除而失效"
+                    elif is_replace_ddl:
+                        reason = "因引用对象被替换而失效"
+                    else:
+                        reason = "未能自动更新"
                     msg += (
                         f"（提示：有 {len(self.last_view_sync_warnings)} 个依赖视图{reason}："
                         + "、".join(self.last_view_sync_warnings)

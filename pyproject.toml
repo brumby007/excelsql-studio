@@ -1,6 +1,6 @@
 [project]
 name = "excelsql-studio"
-version = "1.0.5"
+version = "1.0.6"
 description = "离线 Excel 多表 SQL 比对与增删改桌面工具（Oracle SQL 兼容，Win11 适配）"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.11"

@@ -449,6 +449,14 @@ class SourcePanel(QWidget):
             self.engine.reload_source(tname)
             self.refresh()
             self.catalogChanged.emit()
+            if self.engine.last_view_sync_warnings:
+                warn_names = self.engine.last_view_sync_warnings
+                QMessageBox.warning(
+                    self,
+                    "依赖视图失效提示",
+                    f"已从原文件重新加载表「{tname}」，以下 {len(warn_names)} 个依赖它的视图因列结构变化当前已失效：\n"
+                    + "、".join(warn_names),
+                )
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "重新加载失败", str(exc))
 
@@ -464,15 +472,26 @@ class SourcePanel(QWidget):
             parent=self,
         )
         if dlg.exec() == ImportDialog.Accepted:
+            view_warnings: list[str] = []
             for it in dlg.selected_items():
                 try:
                     if it.table_name.upper() != tname.upper():
                         self.engine.remove_table(tname)
+                        view_warnings.extend(self.engine.last_view_sync_warnings)
                     self.engine.add_source(it.path, it.sheet, it.table_name, it.options, replace=True)
+                    view_warnings.extend(self.engine.last_view_sync_warnings)
                 except Exception as exc:  # noqa: BLE001
                     QMessageBox.critical(self, "重新导入失败", str(exc))
             self.refresh()
             self.catalogChanged.emit()
+            view_warnings = list(dict.fromkeys(view_warnings))
+            if view_warnings:
+                QMessageBox.warning(
+                    self,
+                    "依赖视图失效提示",
+                    f"表「{tname}」已按新选项重新导入，以下 {len(view_warnings)} 个依赖它的视图因表名或列结构变化当前已失效：\n"
+                    + "、".join(view_warnings),
+                )
 
     def rename_table_dialog(self, tname: str) -> None:
         new_name, ok = QInputDialog.getText(self, "重命名表", f"将表「{tname}」重命名为：", text=tname)

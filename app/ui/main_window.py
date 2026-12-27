@@ -666,10 +666,20 @@ class MainWindow(QMainWindow):
         }
 
         opts = LoadOptions()
+        demo_view_warnings: list[str] = []
         for (fname, alias), tbl in files_data.items():
             fpath = os.path.join(demo_dir, fname)
             export_xlsx(fpath, [SheetSpec("Sheet1", tbl)])
             self.engine.add_source(fpath, "Sheet1", alias, opts, replace=True)
+            demo_view_warnings.extend(self.engine.last_view_sync_warnings)
+        demo_view_warnings = list(dict.fromkeys(demo_view_warnings))
+        if demo_view_warnings:
+            QMessageBox.warning(
+                self,
+                "依赖视图失效提示",
+                f"演示数据覆盖了同名表，以下 {len(demo_view_warnings)} 个依赖视图因列结构变化当前已失效：\n"
+                + "、".join(demo_view_warnings),
+            )
 
         demo_sql = (
             "-- 【演示1】A表(线上) + B表(线下) + C表(补单) 按客户号汇总金额，与 D表(财务总账) 核对差异（按 F8 执行）\n"
