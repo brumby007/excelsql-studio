@@ -67,7 +67,8 @@ excelsql-studio/
     ├── test_qa_round4.py        # 第四轮复测报告（模板命名空列、main.视图、CTE遮蔽与LF转义）回归套件
     ├── test_qa_round5.py        # 第五轮复测报告（DROP 依赖视图告警、命名空列开关与文案空格）回归套件
     ├── test_qa_round6.py        # 第六轮复测报告（替换式改表视图失效告警、UI 重载/重配置弹窗）回归套件
-    └── test_qa_round7.py        # 第七轮独立测试报告（DUAL 保护、比对精度、工作区原子加载等 D-01~D-13）回归套件
+    ├── test_qa_round7.py        # 第七轮独立测试报告（DUAL 保护、比对精度、工作区原子加载等 D-01~D-13）回归套件
+    └── test_qa_round8.py        # 第八轮复测报告（混合数值/文本比对精度 N-01、日期解析报错 N-02）回归套件
 ```
 
 ---

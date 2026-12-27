@@ -403,11 +403,12 @@ CREATE OR REPLACE MACRO ora_parse_ts(s) AS (
 CREATE OR REPLACE MACRO ora_to_date(s) AS CAST(ora_parse_ts(s) AS DATE),
                         (s, strftime_fmt) AS (
     CASE
-        WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL
+        WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' OR strftime_fmt IS NULL THEN NULL
         ELSE CAST(COALESCE(
             try_strptime(trim(CAST(s AS VARCHAR)), strftime_fmt),
             try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '.%f', '')),
-            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '%f', ''))
+            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '%f', '')),
+            error('TO_DATE 解析失败：字符串 "' || trim(CAST(s AS VARCHAR)) || '" 与格式 "' || CAST(strftime_fmt AS VARCHAR) || '" 不匹配')
         ) AS DATE)
     END
 );
@@ -415,11 +416,12 @@ CREATE OR REPLACE MACRO ora_to_date(s) AS CAST(ora_parse_ts(s) AS DATE),
 CREATE OR REPLACE MACRO ora_to_timestamp(s) AS ora_parse_ts(s),
                         (s, strftime_fmt) AS (
     CASE
-        WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL
+        WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' OR strftime_fmt IS NULL THEN NULL
         ELSE COALESCE(
             try_strptime(trim(CAST(s AS VARCHAR)), strftime_fmt),
             try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '.%f', '')),
-            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '%f', ''))
+            try_strptime(trim(CAST(s AS VARCHAR)), replace(strftime_fmt, '%f', '')),
+            error('TO_TIMESTAMP 解析失败：字符串 "' || trim(CAST(s AS VARCHAR)) || '" 与格式 "' || CAST(strftime_fmt AS VARCHAR) || '" 不匹配')
         )
     END
 );

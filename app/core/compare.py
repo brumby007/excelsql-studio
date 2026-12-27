@@ -1,6 +1,7 @@
 """Visual data comparison: builds a FULL OUTER JOIN based comparison query."""
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field, asdict
 from decimal import Decimal, InvalidOperation
@@ -148,6 +149,25 @@ def _tol_decimal_sql(tol: float) -> str | None:
     return f"CAST('{s}' AS DECIMAL(38, {max(scale, 1)}))"
 
 
+_PLAIN_DEC_RE = r"^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)$"
+
+
+def _canon_decimal_sql(s: str) -> str:
+    """SQL expression canonicalizing a plain decimal literal string.
+
+    Drops a leading '+', leading zeros in the integer part, trailing zeros in the
+    fractional part, and normalizes '-0' to '0'. Two numeric values are equal iff their
+    canonical strings match, which keeps full precision beyond DECIMAL(38, 18).
+    """
+    body = f"ltrim({s}, '+-')"
+    trimmed = f"(CASE WHEN contains({body}, '.') THEN rtrim(rtrim({body}, '0'), '.') ELSE {body} END)"
+    int_p = f"split_part({trimmed}, '.', 1)"
+    frac_p = f"split_part({trimmed}, '.', 2)"
+    int_n = f"COALESCE(NULLIF(regexp_replace({int_p}, '^0+', ''), ''), '0')"
+    return (f"(CASE WHEN left({s}, 1) = '-' AND NOT ({int_n} = '0' AND {frac_p} = '') THEN '-' ELSE '' END"
+            f" || {int_n} || CASE WHEN {frac_p} = '' THEN '' ELSE '.' || {frac_p} END)")
+
+
 def _num_close(ln: str, rn: str, exact: bool, tol: float, tol_dec: str | None) -> str:
     """SQL condition: two non-NULL numeric expressions are within tolerance."""
     if exact and tol_dec is not None:
@@ -226,6 +246,8 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
             out_cols.append(f"COALESCE(CAST(L.{qi(la)} AS VARCHAR), CAST(R.{qi(rb)} AS VARCHAR)) AS {qi(name)}")
 
     eqs: list[str] = []
+    l_extra: list[str] = []   # helper columns added to the L CTE (computed once per row)
+    r_extra: list[str] = []   # helper columns added to the R CTE
     highlight: dict[str, str] = {}
     hidden: set[str] = set()
     tol = float(spec.tolerance or 0)
@@ -252,35 +274,98 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
         elif mixed_num:
             # One side numeric, the other text: only text that parses as a number is compared
             # numerically; unparseable text is a real difference (never NULL-equals-NULL).
-            num_expr, text_expr, num_type = (lc, rc, lty) if l_num else (rc, lc, rty)
-            txt_raw = f"CAST({text_expr} AS VARCHAR)"
-            txt_blank = f"({text_expr} IS NULL OR trim({txt_raw}) = '')"
-            txt_dec = f"TRY_CAST(replace(trim({txt_raw}), ',', '') AS DECIMAL(38, 12))"
-            unparseable = f"(NOT {txt_blank} AND {txt_dec} IS NULL)"
+            # Text is never rounded to a fixed DECIMAL scale: exact equality uses canonical
+            # decimal strings, tolerance checks use DECIMAL(38, 18) when both sides fit
+            # losslessly, then exact HUGEINT integers, then a DOUBLE fallback. Text parsing
+            # helpers are computed once per row as extra columns in the L/R CTEs.
+            num_col = la if l_num else rb
+            text_col = rb if l_num else la
+            num_type = lty if l_num else rty
+            n_side, t_side = ("L", "R") if l_num else ("R", "L")
+            nq, tq = qi(num_col), qi(text_col)
+
+            def _helper(side: str, tag: str, expr: str, idx: int = i) -> str:
+                name = f"__h_{idx}_{tag}"
+                (r_extra if side == "R" else l_extra).append(f"{expr} AS {qi(name)}")
+                return f"{side}.{qi(name)}"
+
+            t_raw = f"CAST({tq} AS VARCHAR)"
+            t_tc = f"replace(trim({t_raw}), ',', '')"
+            t_blank = _helper(t_side, "blank", f"({tq} IS NULL OR trim({t_raw}) = '')")
+            t_plain = _helper(t_side, "plain", f"regexp_matches({t_tc}, '{_PLAIN_DEC_RE}')")
+            t_canon = _helper(t_side, "canon",
+                              f"(CASE WHEN regexp_matches({t_tc}, '{_PLAIN_DEC_RE}') "
+                              f"THEN {_canon_decimal_sql(t_tc)} ELSE NULL END)")
+            t_dec18 = _helper(t_side, "dec18", f"TRY_CAST({t_tc} AS DECIMAL(38, 18))")
+            t_dbl = _helper(t_side, "dbl", f"TRY_CAST({t_tc} AS DOUBLE)")
+            n_eff_unq = f"COALESCE({nq}, 0)" if spec.null_as_zero else nq
+            n_eff = f"COALESCE({n_side}.{nq}, 0)" if spec.null_as_zero else f"{n_side}.{nq}"
+            n_dbl = _helper(n_side, "dbl", f"CAST({n_eff_unq} AS DOUBLE)")
             if spec.null_as_zero:
-                num_eff = f"COALESCE({num_expr}, 0)"
-                txt_eff = f"CASE WHEN {txt_blank} THEN CAST(0 AS DECIMAL(38, 12)) ELSE {txt_dec} END"
+                zero_dbl, zero_txt = "CAST(0 AS DOUBLE)", "'0'"
+                zero_dec18 = "CAST(0 AS DECIMAL(38, 18))"
+                t_eff_isnull = "FALSE"
             else:
-                num_eff = num_expr
-                txt_eff = f"CASE WHEN {txt_blank} THEN NULL ELSE {txt_dec} END"
+                zero_dbl, zero_txt = "CAST(NULL AS DOUBLE)", "NULL"
+                zero_dec18 = "CAST(NULL AS DECIMAL(38, 18))"
+                t_eff_isnull = t_blank
+            t_dbl_eff = f"(CASE WHEN {t_blank} THEN {zero_dbl} ELSE {t_dbl} END)"
             if is_exact_numeric(num_type):
-                num_cmp = f"CAST({num_eff} AS DECIMAL(38, 12))"
-                txt_cmp = txt_eff
-                exact = True
+                n_canon = _helper(n_side, "canon", _canon_decimal_sql(f"CAST({n_eff_unq} AS VARCHAR)"))
+                n_dec18 = _helper(n_side, "dec18", f"TRY_CAST({n_eff_unq} AS DECIMAL(38, 18))")
+                # Decimal values with scale > 18 lose digits when cast to DECIMAL(38, 18)
+                m = re.match(r"(?:DECIMAL|NUMERIC)\s*\(\s*\d+\s*,\s*(\d+)\s*\)", num_type.upper())
+                scale_ok = "FALSE" if (m and int(m.group(1)) > 18) else "TRUE"
+                t_is18_cond = (f"{t_dec18} IS NOT NULL AND (NOT {t_plain} OR "
+                               f"(length(ltrim(split_part({t_canon}, '.', 1), '-')) <= 20 AND "
+                               f"length(split_part({t_canon}, '.', 2)) <= 18))")
+                t_canon_eff = f"(CASE WHEN {t_blank} THEN {zero_txt} ELSE {t_canon} END)"
+                t_eff18 = (f"(CASE WHEN {t_blank} THEN {zero_dec18} "
+                           f"WHEN {t_is18_cond} THEN {t_dec18} ELSE NULL END)") if spec.null_as_zero else \
+                          f"(CASE WHEN {t_is18_cond} THEN {t_dec18} ELSE NULL END)"
+                t_parseable = f"({t_plain} OR {t_dec18} IS NOT NULL OR {t_dbl} IS NOT NULL)"
+                unparseable = f"(NOT {t_blank} AND NOT {t_parseable})"
+                both18 = f"({t_eff18} IS NOT NULL AND {n_dec18} IS NOT NULL AND {scale_ok})"
+                if tol <= 0:
+                    dec_close = f"({n_dec18} = {t_eff18})"
+                elif tol_dec is not None:
+                    dec_close = f"(abs(({n_dec18}) - ({t_eff18})) <= {tol_dec})"
+                else:
+                    dec_close = f"(abs(CAST({n_dec18} AS DOUBLE) - CAST({t_eff18} AS DOUBLE)) <= {tol!r})"
+                t_int = f"TRY_CAST({t_canon_eff} AS HUGEINT)"
+                n_int = f"TRY_CAST({n_canon} AS HUGEINT)"
+                both_int = (f"({t_canon_eff} IS NOT NULL AND NOT contains({t_canon_eff}, '.') "
+                            f"AND NOT contains({n_canon}, '.') AND {t_int} IS NOT NULL "
+                            f"AND {n_int} IS NOT NULL)")
+                if tol <= 0:
+                    int_close = f"({n_int} = {t_int})"
+                elif tol_dec is not None:
+                    int_close = f"(abs(({n_int}) - ({t_int})) <= {tol_dec})"
+                else:
+                    int_close = f"(abs(CAST({n_int} AS DOUBLE) - CAST({t_int} AS DOUBLE)) <= {tol!r})"
+                if tol <= 0:
+                    dbl_close = f"({n_dbl} IS NOT DISTINCT FROM {t_dbl_eff})"
+                else:
+                    dbl_close = f"(abs(({n_dbl}) - ({t_dbl_eff})) <= {tol!r})"
+                plain_neq = f"WHEN {t_plain} THEN FALSE " if tol <= 0 else ""
+                close = (f"(CASE WHEN {t_canon_eff} IS NOT NULL AND {n_canon} = {t_canon_eff} THEN TRUE "
+                         f"WHEN {both18} THEN {dec_close} "
+                         f"WHEN {both_int} THEN {int_close} "
+                         f"{plain_neq}"
+                         f"ELSE {dbl_close} END)")
             else:
-                num_cmp = f"CAST({num_eff} AS DOUBLE)"
-                txt_cmp = f"CAST({txt_eff} AS DOUBLE)"
-                exact = False
-            if tol <= 0:
-                close = f"(({num_cmp}) IS NOT DISTINCT FROM ({txt_cmp}))"
-            else:
-                close = _num_close(num_cmp, txt_cmp, exact, tol, tol_dec)
+                # Approximate numeric column: compare as DOUBLE, tolerate a tiny relative epsilon
+                unparseable = f"(NOT {t_blank} AND {t_dbl} IS NULL)"
+                if tol <= 0:
+                    close = f"({n_dbl} IS NOT DISTINCT FROM {t_dbl_eff})"
+                else:
+                    close = _num_close(n_dbl, t_dbl_eff, False, tol, tol_dec)
             eq = (
                 f"(NOT {unparseable} AND "
-                f"((({num_eff}) IS NULL AND ({txt_eff}) IS NULL) OR "
-                f"(({num_eff}) IS NOT NULL AND ({txt_eff}) IS NOT NULL AND {close})))"
+                f"((({n_eff}) IS NULL AND {t_eff_isnull}) OR "
+                f"(({n_eff}) IS NOT NULL AND NOT ({t_eff_isnull}) AND {close})))"
             )
-            diff_expr = f"(CAST({num_eff} AS DOUBLE) - CAST({txt_eff} AS DOUBLE))"
+            diff_expr = f"(CAST({n_eff} AS DOUBLE) - {t_dbl_eff})"
         else:
             eq = f"({_text_expr(lc, lty, spec)} IS NOT DISTINCT FROM {_text_expr(rc, rty, spec)})"
             diff_expr = None
@@ -297,8 +382,10 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
     all_eq = " AND ".join(eqs) if eqs else "TRUE"
     out_cols[0] = out_cols[0].replace("{all_eq}", all_eq)
     on = " AND ".join(f"{a} = {b}" for a, b in zip(lk, rk))
-    sql = (f"WITH L AS (SELECT *, TRUE AS __lp FROM ({lsql}) __l), "
-           f"R AS (SELECT *, TRUE AS __rp FROM ({rsql}) __r)\n"
+    l_sel = "SELECT *, TRUE AS __lp" + "".join(f", {e}" for e in l_extra)
+    r_sel = "SELECT *, TRUE AS __rp" + "".join(f", {e}" for e in r_extra)
+    sql = (f"WITH L AS ({l_sel} FROM ({lsql}) __l), "
+           f"R AS ({r_sel} FROM ({rsql}) __r)\n"
            f"SELECT {', '.join(out_cols)}\nFROM L FULL OUTER JOIN R ON {on}\n"
            f"ORDER BY CASE {qi(STATUS_COL)} WHEN '不一致' THEN 1 WHEN '仅左表' THEN 2 WHEN '仅右表' THEN 3 ELSE 4 END")
     try:
