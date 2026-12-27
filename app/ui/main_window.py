@@ -449,12 +449,12 @@ class MainWindow(QMainWindow):
                         lambda t=ti.name: self.source_panel.write_back_to_source(t),
                     )
         self._save_tbl_menu.addSeparator()
-        act_esc_save = self._save_tbl_menu.addAction("CSV 另存为时防公式注入 (= + - @)")
+        act_esc_save = self._save_tbl_menu.addAction("CSV 另存为时防公式注入 (= + - @ / 制表符 / 换行，含表头)")
         act_esc_save.setCheckable(True)
         act_esc_save.setChecked(self.source_panel.escape_csv_formulas)
         act_esc_save.toggled.connect(lambda v: setattr(self.source_panel, "escape_csv_formulas", bool(v)))
 
-        act_esc_wb = self._save_tbl_menu.addAction("CSV 写回原文件时也防公式注入")
+        act_esc_wb = self._save_tbl_menu.addAction("CSV 写回原文件时也防公式注入（含表头与前导行）")
         act_esc_wb.setCheckable(True)
         act_esc_wb.setChecked(self.source_panel.escape_csv_on_write_back)
         act_esc_wb.toggled.connect(lambda v: setattr(self.source_panel, "escape_csv_on_write_back", bool(v)))

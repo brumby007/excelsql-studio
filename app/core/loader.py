@@ -67,6 +67,8 @@ class LoadedSheet:
     csv_encoding: str = "utf-8-sig"
     csv_delimiter: str = ","
     ignored_trailing_cols: int = 0                               # count of stray trailing columns ignored
+    ignored_stray_rows: int = 0                                  # count of non-empty trailing isolated stray rows ignored
+    skipped_empty_rows: int = 0                                  # count of interior blank rows skipped
 
 
 class LoadError(Exception):
@@ -211,11 +213,16 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
         width = raw_width
     else:
         col_non_blank = [0] * raw_width
-        for r in data:
-            lim = min(len(r), raw_width)
-            for c_idx in range(lim):
-                if not _is_blank(r[c_idx]):
-                    col_non_blank[c_idx] += 1
+        if trim:
+            for r in data:
+                for c_idx, v in enumerate(r):
+                    if v is not None and not (type(v) is str and v.strip() == ""):
+                        col_non_blank[c_idx] += 1
+        else:
+            for r in data:
+                for c_idx, v in enumerate(r):
+                    if v is not None and v != "":
+                        col_non_blank[c_idx] += 1
 
         # Always drop trailing columns that have neither header nor data
         width = raw_width
@@ -224,19 +231,19 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
         non_empty_width = width
 
         if opts.ignore_nameless_trailing_cols and any(has_hdr[:width]):
-            # 1) Isolated stray headers/cells separated from the main table by >=1 completely empty column (4.2 / S3.7 & S3.1)
+            # 1) Nameless stray cells separated from the main table by >=1 completely empty column:
+            #    NEVER drop columns that have an explicit header text (`has_hdr[c] == True`)! (Round-4 4.1)
             for g in range(1, width):
                 if not has_hdr[g] and col_non_blank[g] == 0:
                     if all(
-                        (col_non_blank[c] == 0) or (not has_hdr[c] and col_non_blank[c] <= 2)
+                        not has_hdr[c] and col_non_blank[c] <= 2
                         for c in range(g + 1, width)
                     ):
-                        # Verify no nameless column after the gap actually fills >=50% of main rows
                         main_n = sum(
                             1 for r in data if any(c0 < len(r) and not _is_blank(r[c0]) for c0 in range(g))
                         )
                         if not any(
-                            not has_hdr[c] and main_n >= 2 and col_non_blank[c] >= 2 and col_non_blank[c] * 2 >= main_n
+                            main_n >= 2 and col_non_blank[c] >= 2 and col_non_blank[c] * 2 >= main_n
                             for c in range(g + 1, width)
                         ):
                             width = g
@@ -245,7 +252,7 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
             while width > 0 and not has_hdr[width - 1] and col_non_blank[width - 1] == 0:
                 width -= 1
 
-            # 2) Contiguous trailing blank-header columns: keep if populated across real data rows (4.1 / S3.5),
+            # 2) Contiguous trailing blank-header columns: keep if populated across real data rows (S3.5),
             #    drop if only sparse stray remark cell(s) (S3.1)
             if any(has_hdr[:width]):
                 last_hdr_idx = max(i for i in range(width) if has_hdr[i])
@@ -293,7 +300,8 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
     if end != len(data):
         data = data[:end]
 
-    # O(1) tail detector for isolated single-cell stray notes below blank-row gap(s) (4.2 / S3.4)
+    ignored_stray_rows = 0
+    # O(1) tail detector for isolated single-cell stray notes below blank-row gap(s) (S3.4)
     if opts.ignore_nameless_trailing_cols and opts.skip_empty_rows and width >= 2 and len(data) >= 3:
         def _row_nb(r) -> int:
             cnt = 0
@@ -331,14 +339,18 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
                 if not _empty(data[k])
             )
             if gap_len >= 2 or has_multi_above:
+                ignored_stray_rows += (t_end - t_start)
                 data = data[:gap_start]
                 continue
             break
 
+    skipped_empty_rows = 0
     if opts.skip_empty_rows:
         # Only rebuild `data` list if there is at least one interior blank row
         if any(_empty(r) for r in data):
+            before_len = len(data)
             data = [r for r in data if not _empty(r)]
+            skipped_empty_rows = before_len - len(data)
 
     header = header_ext[:width]
     names, originals = make_column_names(header, opts.normalize_names)
@@ -352,6 +364,8 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
         originals,
         above,
         ignored_trailing_cols=ignored_cols,
+        ignored_stray_rows=ignored_stray_rows,
+        skipped_empty_rows=skipped_empty_rows,
     )
 
 
@@ -467,7 +481,7 @@ def cache_dir() -> str:
 
 def _cache_key(path: str, sheet: str, opts: LoadOptions) -> str:
     st = os.stat(path)
-    raw = f"v6|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
+    raw = f"v7|{os.path.abspath(path)}|{st.st_mtime_ns}|{st.st_size}|{sheet}|{opts.key()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
@@ -531,6 +545,8 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
                     csv_encoding=meta.get("csv_encoding", "utf-8-sig"),
                     csv_delimiter=meta.get("csv_delimiter", ","),
                     ignored_trailing_cols=int(meta.get("ignored_trailing_cols", 0)),
+                    ignored_stray_rows=int(meta.get("ignored_stray_rows", 0)),
+                    skipped_empty_rows=int(meta.get("skipped_empty_rows", 0)),
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -552,6 +568,8 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
                         "csv_encoding": ls.csv_encoding,
                         "csv_delimiter": ls.csv_delimiter,
                         "ignored_trailing_cols": ls.ignored_trailing_cols,
+                        "ignored_stray_rows": ls.ignored_stray_rows,
+                        "skipped_empty_rows": ls.skipped_empty_rows,
                     },
                     f,
                     ensure_ascii=False,

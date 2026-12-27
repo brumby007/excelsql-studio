@@ -49,19 +49,18 @@ def test_4_1_trailing_blank_header_column_with_real_data_is_preserved_not_droppe
     assert ws_after.cell(2, 2).value == "备注一(已核)"
 
 
-def test_4_2_isolated_right_header_and_distant_bottom_single_cell_stray_stripped(tmp_path):
-    """4.2 (S3.7 & S3.4): Isolated header text separated by empty column(s) with no data, and
-    distant single-cell stray notes separated by blank rows below the table, are stripped."""
-    xlsx = tmp_path / "右侧孤立表头与下方滞留格.xlsx"
+def test_4_2_isolated_right_stray_cell_and_distant_bottom_single_cell_stray_stripped(tmp_path):
+    """4.2: Nameless stray cells separated by empty column(s), and distant single-cell stray notes
+    separated by blank rows below the table, are stripped (while named columns are preserved per Round-4 4.1)."""
+    xlsx = tmp_path / "右侧无名残留与下方滞留格.xlsx"
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "台账"
-    # S3.7: A1='单号', B1='金额', C1/D1 blank, E1='备注' (isolated header with zero data in E)
     ws.cell(1, 1, "单号")
     ws.cell(1, 2, "金额")
-    ws.cell(1, 5, "备注")
     ws.cell(2, 1, "A01")
     ws.cell(2, 2, 100)
+    ws.cell(2, 5, "右侧零星注记")  # Nameless stray cell after blank columns C, D
     ws.cell(3, 1, "A02")
     ws.cell(3, 2, 200)
     # S3.4: Distant single stray cell in A10 after 6 blank rows
@@ -73,6 +72,7 @@ def test_4_2_isolated_right_header_and_distant_bottom_single_cell_stray_stripped
     assert ls.table["单号"].to_pylist() == ["A01", "A02"]
     assert ls.table["金额"].to_pylist() == [100, 200]
     assert ls.ignored_trailing_cols == 3  # C, D, E ignored
+    assert ls.ignored_stray_rows == 1     # A10 ignored
 
     # Contiguous empty named column (no gap, e.g. C1='备注') MUST still be preserved!
     xlsx_contig = tmp_path / "紧邻空备注列.xlsx"

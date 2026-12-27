@@ -252,7 +252,9 @@ class ResultGridWidget(QWidget):
 
         self.chk_csv_safe = QCheckBox("CSV防公式")
         self.chk_csv_safe.setChecked(True)
-        self.chk_csv_safe.setToolTip("导出 CSV 时自动为 =、+、-、@ 开头的非数字文本加单引号前缀，防止 Excel 打开时误执行公式")
+        self.chk_csv_safe.setToolTip(
+            "导出 CSV 时自动为 =、+、-、@ 及制表符/回车换行(\\t/\\r/\\n)开头的非数字单元格（含表头与前导行）加单引号前缀，防止 Excel 打开时误执行公式"
+        )
         bar.addWidget(self.chk_csv_safe)
 
         btn_xlsx = QPushButton("导出 Excel / CSV…")

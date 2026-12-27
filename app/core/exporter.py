@@ -145,7 +145,7 @@ def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None)
     wb.close()
 
 
-_CSV_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r", "\n")
 _SAFE_SIGNED_NUM_RE = None
 
 

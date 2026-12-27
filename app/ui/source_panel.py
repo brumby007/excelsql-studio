@@ -370,10 +370,22 @@ class SourcePanel(QWidget):
         except Exception:  # noqa: BLE001
             nrows = 0
         ext = os.path.splitext(src.path)[1].lower()
-        detail_note = (
-            "\n\n说明：其他工作表、表头上方标题合并区、列宽及嵌入图片将保留；"
-            "目标数据区中的单元格将以计算后的纯数据值写回（数据区内合并单元格与隔行样式会按首行样式统一整理）。"
-        )
+        from ..core.loader import CSV_EXT
+        if ext in CSV_EXT:
+            esc_state = (
+                "已开启（对 = + - @ 及制表符/换行开头的非数字格与表头/前导行加单引号）"
+                if self.escape_csv_on_write_back
+                else "未开启（按内存值原样忠实写回；可在顶部「保存/写回表」菜单开启）"
+            )
+            detail_note = (
+                f"\n\n说明：将沿用原 CSV 编码（{src.csv_encoding}）、分隔符（{repr(src.csv_delimiter)}）与表头前导说明行。"
+                f"\n当前 CSV 防公式注入转义：{esc_state}"
+            )
+        else:
+            detail_note = (
+                "\n\n说明：其他工作表、表头上方标题合并区、列宽及嵌入图片将保留；"
+                "目标数据区中的单元格将以计算后的纯数据值写回（数据区内合并单元格与隔行样式会按首行样式统一整理）。"
+            )
         if ext in (".xlsx", ".xlsm") and nrows > FAST_WRITEBACK_THRESHOLD:
             single_xlsx = False
             if ext == ".xlsx":
@@ -391,6 +403,14 @@ class SourcePanel(QWidget):
                 detail_note += (
                     f"\n\n提示：当前表共 {nrows:,} 行且为多工作表/宏工作簿，为完整保留其他工作表与样式将执行原地写回，可能需要数十秒，请耐心等待。"
                 )
+
+        if src.ignored_trailing_cols or src.ignored_stray_rows:
+            stray_parts: list[str] = []
+            if src.ignored_trailing_cols:
+                stray_parts.append(f"{src.ignored_trailing_cols} 列右侧无名残留")
+            if src.ignored_stray_rows:
+                stray_parts.append(f"{src.ignored_stray_rows} 行尾部孤立残留")
+            detail_note += f"\n提示：导入时曾自动忽略{'、'.join(stray_parts)}，写回后原工作表中这些表外残留格将被一并清理。"
 
         ans = QMessageBox.question(
             self,
@@ -462,6 +482,13 @@ class SourcePanel(QWidget):
             self.engine.rename_table(tname, new_name.strip())
             self.refresh()
             self.catalogChanged.emit()
+            if self.engine.last_view_sync_warnings:
+                QMessageBox.warning(
+                    self,
+                    "部分依赖视图未自动更新",
+                    f"表已重命名为「{new_name.strip()}」，但有 {len(self.engine.last_view_sync_warnings)} 个依赖视图未能自动更新：\n"
+                    + "、".join(self.engine.last_view_sync_warnings),
+                )
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "重命名失败", str(exc))
 

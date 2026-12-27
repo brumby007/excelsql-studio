@@ -69,6 +69,8 @@ class SourceInfo:
     dirty: bool = False
     csv_encoding: str = "utf-8-sig"
     csv_delimiter: str = ","
+    ignored_trailing_cols: int = 0
+    ignored_stray_rows: int = 0
 
     @property
     def display_file(self) -> str:
@@ -140,6 +142,7 @@ class Engine:
         self.lock = threading.RLock()
         self.mode = "oracle"
         self.sources: dict[str, SourceInfo] = {}   # key: upper(table name)
+        self.last_view_sync_warnings: list[str] = []
         try:
             self.con.execute("SET preserve_insertion_order = true")
         except duckdb.Error:
@@ -183,6 +186,8 @@ class Engine:
                 file_mtime=os.path.getmtime(path),
                 csv_encoding=ls.csv_encoding,
                 csv_delimiter=ls.csv_delimiter,
+                ignored_trailing_cols=ls.ignored_trailing_cols,
+                ignored_stray_rows=ls.ignored_stray_rows,
             )
             self.sources[name.upper()] = info
         return info
@@ -209,46 +214,116 @@ class Engine:
             self.con.execute(f"DROP TABLE IF EXISTS {qi(name)}")
             self.sources.pop(name.upper(), None)
 
-    def _rewrite_views_for_renamed_table(self, old_name: str, new_name: str) -> None:
-        """Automatically update user views referencing `old_name` so they stay valid after table rename (4.5)."""
+    def _rewrite_views_for_renamed_table(self, old_name: str, new_name: str) -> list[str]:
+        """Automatically update user views referencing `old_name` (including `main.<old_name>` and
+        lexically unshadowed CTE bodies). Returns names of views that failed to rebuild."""
         import sqlglot
         from sqlglot import exp
 
+        self.last_view_sync_warnings = []
         old_u = old_name.strip().upper()
         new_clean = new_name.strip()
         if not old_u or not new_clean or old_u == new_clean.upper():
-            return
+            return []
         views = self.user_views()
         if not views:
-            return
+            return []
         need_quote = (not bool(_SIMPLE_IDENT_RE.match(new_clean))) or (new_clean.upper() in SQL_RESERVED_WORDS)
         new_ident = exp.Identifier(this=new_clean, quoted=need_quote)
-        for _vname, vsql in views:
+
+        def _is_shadowed_by_cte(node: exp.Expression) -> bool:
+            child = node
+            parent = child.parent
+            while parent is not None:
+                if isinstance(parent, exp.With) and isinstance(child, exp.CTE):
+                    recursive = bool(parent.args.get("recursive"))
+                    for cte_item in parent.expressions:
+                        if cte_item is child:
+                            if recursive and cte_item.alias and cte_item.alias.upper() == old_u:
+                                return True
+                            break
+                        if cte_item.alias and cte_item.alias.upper() == old_u:
+                            return True
+                else:
+                    with_clause = parent.args.get("with_")
+                    if isinstance(with_clause, exp.With) and child is not with_clause:
+                        for cte_item in with_clause.expressions:
+                            if cte_item.alias and cte_item.alias.upper() == old_u:
+                                return True
+                child = parent
+                parent = child.parent
+            return False
+
+        def _is_main_or_unqualified_db(db_name: str, cat_name: str = "") -> bool:
+            if cat_name and cat_name.lower() != "memory":
+                return False
+            return (not db_name) or (db_name.lower() == "main")
+
+        failed: list[str] = []
+        for vname, vsql in views:
             try:
                 ast = sqlglot.parse_one(vsql, read="duckdb")
             except Exception:  # noqa: BLE001
-                continue
-            cte_names = {c.alias.upper() for c in ast.find_all(exp.CTE) if c.alias}
-            if old_u in cte_names:
+                if re.search(rf"\b{re.escape(old_name.strip())}\b", vsql, re.IGNORECASE):
+                    failed.append(vname)
                 continue
             changed = False
-            unaliased_hit = False
-            for tbl in ast.find_all(exp.Table):
-                if not tbl.db and tbl.name.upper() == old_u:
-                    if not tbl.alias:
-                        unaliased_hit = True
-                    tbl.set("this", new_ident.copy())
-                    changed = True
-            if unaliased_hit:
-                for col in ast.find_all(exp.Column):
-                    if col.table and col.table.upper() == old_u:
+            unaliased_scopes: set[int] = set()
+            for tbl in list(ast.find_all(exp.Table)):
+                if tbl.name.upper() != old_u:
+                    continue
+                if not _is_main_or_unqualified_db(tbl.db, tbl.catalog):
+                    continue
+                # Schema-qualified `main.B` always refers to base schema, never a CTE
+                if not tbl.db and _is_shadowed_by_cte(tbl):
+                    continue
+                if not tbl.alias:
+                    anc = tbl.parent
+                    while anc is not None and not isinstance(anc, exp.Select):
+                        anc = anc.parent
+                    if anc is not None:
+                        unaliased_scopes.add(id(anc))
+                tbl.set("this", new_ident.copy())
+                changed = True
+
+            if unaliased_scopes:
+                for col in list(ast.find_all(exp.Column)):
+                    if not (col.table and col.table.upper() == old_u):
+                        continue
+                    col_db = col.db
+                    if col_db and col_db.lower() != "main":
+                        continue
+                    if not col_db and _is_shadowed_by_cte(col):
+                        continue
+                    # Rewrite if enclosed in (or correlated under) an unaliased rewritten Select scope
+                    anc = col.parent
+                    in_rewritten_scope = False
+                    shadowed_by_local_alias = False
+                    while anc is not None:
+                        if isinstance(anc, exp.Select):
+                            if id(anc) in unaliased_scopes:
+                                in_rewritten_scope = True
+                                break
+                            # Check if this inner Select defines another source aliased as `old_u`
+                            from_ = anc.args.get("from_")
+                            local_srcs = ([from_.this] if from_ else []) + [
+                                j.this for j in (anc.args.get("joins") or [])
+                            ]
+                            if any(s is not None and s.alias and s.alias.upper() == old_u for s in local_srcs):
+                                shadowed_by_local_alias = True
+                                break
+                        anc = anc.parent
+                    if in_rewritten_scope and not shadowed_by_local_alias:
                         col.set("table", new_ident.copy())
+
             if changed and isinstance(ast, exp.Create):
                 ast.set("replace", True)
                 try:
                     self.con.execute(ast.sql("duckdb"))
                 except Exception:  # noqa: BLE001
-                    pass
+                    failed.append(vname)
+        self.last_view_sync_warnings = failed
+        return failed
 
     def rename_table(self, old: str, new: str) -> None:
         new_clean = new.strip()
@@ -410,8 +485,15 @@ class Engine:
                     count = int(rows[0][0]) if rows else 0
                 elif res is not None and res.description:
                     res.fetchall()
+                self.last_view_sync_warnings = []
                 self._sync_catalog_and_dirty(kind, duck_sql)
                 msg = _kind_message(kind, count)
+                if self.last_view_sync_warnings:
+                    msg += (
+                        f"（提示：有 {len(self.last_view_sync_warnings)} 个依赖视图未能自动更新："
+                        + "、".join(self.last_view_sync_warnings)
+                        + "）"
+                    )
                 return ExecResult(
                     sql,
                     duck_sql,

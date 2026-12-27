@@ -225,7 +225,14 @@ class ImportDialog(QDialog):
             types_str = "，".join(f"{f.name}:{f.type}" for f in list(ls.table.schema)[:6])
             if ls.table.num_columns > 6:
                 types_str += " …"
-            ignored_note = f" · 已自动忽略 {ls.ignored_trailing_cols} 列表外残留" if ls.ignored_trailing_cols else ""
+            notes: list[str] = []
+            if ls.ignored_trailing_cols:
+                notes.append(f"已自动忽略 {ls.ignored_trailing_cols} 列表外残留")
+            if ls.ignored_stray_rows:
+                notes.append(f"已忽略 {ls.ignored_stray_rows} 行尾部孤立残留")
+            if ls.skipped_empty_rows:
+                notes.append(f"已跳过 {ls.skipped_empty_rows} 行内部空行")
+            ignored_note = (" · " + "，".join(notes)) if notes else ""
             self.preview_label.setText(
                 f"数据预览（{os.path.basename(path)} {sheet} — 共 {ls.table.num_rows:,} 行，{ls.table.num_columns} 列{ignored_note} | {types_str}）："
             )

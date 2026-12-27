@@ -63,7 +63,8 @@ excelsql/
     ├── test_engine_and_ui.py    # Excel 读写、写回备份、比对、10万行性能与无头 UI 集成测试
     ├── test_qa_regressions.py   # 第一轮独立测试报告回归用例套件
     ├── test_qa_round2.py        # 第二轮复测报告（R1-R9 / L4）回归用例套件
-    └── test_qa_round3.py        # 第三轮复测报告（4.1-4.6 边界与保护）回归用例套件
+    ├── test_qa_round3.py        # 第三轮复测报告（4.1-4.6 边界与保护）回归用例套件
+    └── test_qa_round4.py        # 第四轮复测报告（模板命名空列、main.视图、CTE遮蔽与LF转义）回归套件
 ```
 
 ---
