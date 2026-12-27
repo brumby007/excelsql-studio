@@ -120,5 +120,5 @@ ExcelSQL Studio 默认启用 **Oracle 兼容模式**，你平时在 PL/SQL Devel
 4. **DuckDB 原生模式**：工具栏可一键切换到 **DuckDB 原生模式**，直接使用 `SELECT * EXCLUDE(列)`、`GROUP BY ALL`、`QUALIFY` 等增强语法。
 5. **`ROWNUM` 分页语义**：`WHERE ROWNUM <= N`、`ROWNUM < N`、`ROWNUM = 1` 与 Oracle 行为一致；`ROWNUM > N`、`ROWNUM = N`（N > 1）、`ROWNUM BETWEEN M AND N` 被实现为**伪分页扩展**（按行号跳过前 N 行 / 取第 N 行），便于直接写分页查询，这一点与 Oracle 原生“返回 0 行”的语义不同，从 Oracle 迁移的 SQL 请注意。
 6. **无精度 `NUMBER` 的默认精度**：`CAST(x AS NUMBER)` / `NUMBER`（未写精度）默认映射为 `DECIMAL(38, 10)`，可精确保留 28 位整数与 10 位小数；超过 28 位的整数或超过 10 位的小数请显式写 `NUMBER(p, s)`。
-7. **`TIMESTAMP '...'` 字面量**：小数秒可省略（`TIMESTAMP '2024-01-02 12:00:00'` 与 `TIMESTAMP '2024-01-02 12:00:00.5'` 均支持），`TO_DATE` / `TO_TIMESTAMP` 带格式掩码时同样兼容省略小数秒的输入；若输入非空且与格式完全不符（如 `TO_DATE('not_a_date', 'YYYY-MM-DD')`），会与 Oracle 一样报错提示，而不是静默返回 `NULL`（空串或 `NULL` 输入仍返回 `NULL`）。
+7. **`TIMESTAMP '...'` 字面量**：小数秒可省略（`TIMESTAMP '2024-01-02 12:00:00'` 与 `TIMESTAMP '2024-01-02 12:00:00.5'` 均支持），`TO_DATE` / `TO_TIMESTAMP` 带格式掩码时同样兼容省略小数秒的输入；若输入非空且与格式完全不符（如 `TO_DATE('not_a_date', 'YYYY-MM-DD')`），会与 Oracle 一样报错提示，而不是静默返回 `NULL`（空串或 `NULL` 输入仍返回 `NULL`）；单参数写法同样严格，`TO_DATE('not_a_date')` / `TO_TIMESTAMP('not_a_date')` 也会报错而不是返回 `NULL`。仅在 `TO_CHAR` 格式化与隐式类型转换等内部解析场景保留宽容回退（无法识别时返回 `NULL`）。
 8. **`DUAL` 写保护**：无论是否带引号或模式前缀（如 `"main"."DUAL"`、`main."DUAL"`），对内置 `DUAL` 表的 `CREATE / DROP / DELETE / TRUNCATE / INSERT / UPDATE / ALTER` 都会被拦截。

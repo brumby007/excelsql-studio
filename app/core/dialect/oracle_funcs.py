@@ -380,7 +380,10 @@ CREATE OR REPLACE MACRO ora_to_number(x) AS (
     END
 );
 
-CREATE OR REPLACE MACRO ora_parse_ts(s) AS (
+-- Lenient timestamp parser: tries common formats, returns NULL when nothing matches.
+-- Used by implicit conversions and TO_CHAR, where a NULL fallback is the historical
+-- behaviour. Explicit TO_DATE / TO_TIMESTAMP calls use ora_parse_ts_strict instead.
+CREATE OR REPLACE MACRO ora_parse_ts_try(s) AS (
     CASE
         WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL
         ELSE COALESCE(
@@ -400,7 +403,17 @@ CREATE OR REPLACE MACRO ora_parse_ts(s) AS (
     END
 );
 
-CREATE OR REPLACE MACRO ora_to_date(s) AS CAST(ora_parse_ts(s) AS DATE),
+CREATE OR REPLACE MACRO ora_parse_ts(s) AS ora_parse_ts_try(s);
+
+CREATE OR REPLACE MACRO ora_to_date(s) AS (
+    CASE
+        WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL
+        ELSE CAST(COALESCE(
+            ora_parse_ts_try(s),
+            error('TO_DATE 解析失败：字符串 "' || trim(CAST(s AS VARCHAR)) || '" 不是有效的日期格式')
+        ) AS DATE)
+    END
+),
                         (s, strftime_fmt) AS (
     CASE
         WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' OR strftime_fmt IS NULL THEN NULL
@@ -413,7 +426,15 @@ CREATE OR REPLACE MACRO ora_to_date(s) AS CAST(ora_parse_ts(s) AS DATE),
     END
 );
 
-CREATE OR REPLACE MACRO ora_to_timestamp(s) AS ora_parse_ts(s),
+CREATE OR REPLACE MACRO ora_to_timestamp(s) AS (
+    CASE
+        WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL
+        ELSE COALESCE(
+            ora_parse_ts_try(s),
+            error('TO_TIMESTAMP 解析失败：字符串 "' || trim(CAST(s AS VARCHAR)) || '" 不是有效的日期时间格式')
+        )
+    END
+),
                         (s, strftime_fmt) AS (
     CASE
         WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' OR strftime_fmt IS NULL THEN NULL
