@@ -225,7 +225,7 @@ def main() -> None:
     with open(os.path.join(PKG_DIR, "内网离线版_使用说明.txt"), "w", encoding="utf-8-sig", newline="\r\n") as f:
         f.write(
             "============================================================\n"
-            "  ExcelSQL Studio v1.0.9 —— Windows 11 内网离线免安装绿色版\n"
+            "  ExcelSQL Studio v1.0.10 —— Windows 11 内网离线免安装绿色版\n"
             "============================================================\n\n"
             "【使用方法（全程断网可用，无需安装 Python 或任何依赖）】\n"
             "1. 将整个压缩包完整解压到内网电脑任意目录（支持中文路径，如 D:\\对账工具\\ExcelSQL_Studio_Win11）。\n"

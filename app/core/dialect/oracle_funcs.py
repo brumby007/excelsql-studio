@@ -382,7 +382,8 @@ CREATE OR REPLACE MACRO ora_to_number(x) AS (
 
 -- Lenient timestamp parser: tries common formats, returns NULL when nothing matches.
 -- Used by implicit conversions and TO_CHAR, where a NULL fallback is the historical
--- behaviour. Explicit TO_DATE / TO_TIMESTAMP calls use ora_parse_ts_strict instead.
+-- behaviour. The single-argument TO_DATE(s) / TO_TIMESTAMP(s) macros below stay strict:
+-- they call ora_parse_ts_try(s) and raise via error(...) when it returns NULL.
 CREATE OR REPLACE MACRO ora_parse_ts_try(s) AS (
     CASE
         WHEN s IS NULL OR trim(CAST(s AS VARCHAR)) = '' THEN NULL

@@ -257,6 +257,24 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
     rsql = source_sql(engine, spec.right, spec.right_is_sql)
     ltypes = {n.upper(): (n, t) for n, t in engine.describe_query(lsql)}
     rtypes = {n.upper(): (n, t) for n, t in engine.describe_query(rsql)}
+    # Columns already present in either source. Generated helper / flag columns must never
+    # collide with them: DuckDB would rename the duplicate, and later layers referencing
+    # the un-renamed name would silently bind to the user's column instead.
+    source_names = set(ltypes) | set(rtypes)
+    helper_prefix = "__h_"
+    _hp_n = 2
+    while any(n.startswith(helper_prefix.upper()) for n in source_names):
+        helper_prefix = f"__h{_hp_n}_"
+        _hp_n += 1
+
+    def _free_flag(base: str) -> str:
+        name, k = base, 2
+        while name.upper() in source_names:
+            name, k = f"{base}{k}", k + 1
+        return name
+
+    lp_flag = _free_flag("__lp")
+    rp_flag = _free_flag("__rp")
 
     def lt(c):
         if c.upper() not in ltypes:
@@ -282,7 +300,7 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
                 warnings.append(f"{side}数据有 {n - nd} 行关联键重复（共 {n} 行），重复键会产生多对多匹配，"
                                 f"建议先 GROUP BY 汇总。")
 
-    out_cols: list[str] = [f"CASE WHEN L.__lp IS NULL THEN '仅右表' WHEN R.__rp IS NULL THEN '仅左表' "
+    out_cols: list[str] = [f"CASE WHEN L.{lp_flag} IS NULL THEN '仅右表' WHEN R.{rp_flag} IS NULL THEN '仅左表' "
                            f"WHEN NOT COALESCE(({{all_eq}}), FALSE) THEN '不一致' ELSE '一致' END AS {qi(STATUS_COL)}"]
     used = {STATUS_COL.upper()}
 
@@ -355,7 +373,7 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
             nq, tq = qi(num_col), qi(text_col)
 
             def _raw(side: str, tag: str, expr: str, depth: int, idx: int = i) -> str:
-                name = qi(f"__h_{idx}_{tag}")
+                name = qi(f"{helper_prefix}{idx}_{tag}")
                 (r_layers if side == "R" else l_layers)[depth].append(f"{expr} AS {name}")
                 return name
 
@@ -388,14 +406,26 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
                 n_dg = _raw(n_side, "dg", _dec_digits_sql(n_canon), 4)
                 t_fl = _raw(t_side, "fl", _dec_frac_len_sql(t_ceff), 4)
                 t_dg = _raw(t_side, "dg", _dec_digits_sql(t_ceff), 4)
+                # Scientific notation beyond the expansion limit (|exp| > 330) is a non-zero
+                # value far outside every exact numeric range; it cannot equal a numeric
+                # value, so tolerance 0 must not fall through to DOUBLE (where it underflows
+                # to 0.0 and matches 0). Zero mantissas ('0e-400') are genuinely zero.
+                t_far = _raw(
+                    t_side, "far",
+                    f"({t_parse} IS NULL AND regexp_matches({t_clean}, '{_SCI_DEC_RE}') "
+                    f"AND regexp_matches(split_part(lower({t_clean}), 'e', 1), '[1-9]'))", 2)
                 t_ceff_o, n_canon_o = _out(t_side, t_ceff), _out(n_side, n_canon)
                 n_fl_o, n_dg_o = _out(n_side, n_fl), _out(n_side, n_dg)
                 t_fl_o, t_dg_o = _out(t_side, t_fl), _out(t_side, t_dg)
+                t_far_o = _out(t_side, t_far)
                 t_parseable = f"({t_parse_o} IS NOT NULL OR {t_dbl_o} IS NOT NULL)"
                 unparseable = f"(NOT {t_blank_o} AND NOT {t_parseable})"
                 both_canon = f"({n_canon_o} IS NOT NULL AND {t_ceff_o} IS NOT NULL)"
                 both_same = f"({both_canon} AND {n_canon_o} = {t_ceff_o})"
                 scale = f"greatest({n_fl_o}, {t_fl_o})"
+                # Scaled integers may use up to 38 digits. Same-sign subtraction always
+                # fits HUGEINT; opposite-sign values can reach ~2e38 (over the 1.70e38
+                # limit), so the distance check below never subtracts them directly.
                 scale_ok = (f"(length({n_dg_o}) + ({scale} - {n_fl_o}) <= 38 "
                             f"AND length({t_dg_o}) + ({scale} - {t_fl_o}) <= 38)")
 
@@ -407,10 +437,19 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
                 if tol > 0:
                     dbl_close = f"(abs(({n_dbl_o}) - ({t_dbl_eff})) <= {tol!r})"
                     kstr = _tol_floor_sql(tol, scale)
+                    k = f"CAST({kstr} AS HUGEINT)"
+                    n_sc = _scaled(n_canon_o, n_dg_o, n_fl_o)
+                    t_sc = _scaled(t_ceff_o, t_dg_o, t_fl_o)
                     exact_ok = f"({both_canon} AND {scale_ok})"
-                    exact_cmp = (f"(CASE WHEN length({kstr}) >= 39 THEN TRUE "
-                                 f"ELSE abs({_scaled(n_canon_o, n_dg_o, n_fl_o)} - "
-                                 f"{_scaled(t_ceff_o, t_dg_o, t_fl_o)}) <= CAST({kstr} AS HUGEINT) END)")
+                    # Same-sign subtraction never overflows HUGEINT; opposite-sign distances
+                    # (|a| + |b|, up to ~2e38) are checked by rearranging into sums that stay
+                    # inside the 38-digit range instead of subtracting the two values.
+                    exact_cmp = (
+                        f"(CASE WHEN length({kstr}) >= 39 THEN TRUE "
+                        f"WHEN ({n_sc} >= 0) = ({t_sc} >= 0) "
+                        f"THEN abs(({n_sc}) - ({t_sc})) <= {k} "
+                        f"WHEN {n_sc} >= 0 THEN (({n_sc}) <= {k} AND -({t_sc}) <= {k} - ({n_sc})) "
+                        f"ELSE (-({n_sc}) <= {k} AND ({t_sc}) <= {k} + ({n_sc})) END)")
                     close = (f"(CASE WHEN {both_same} THEN TRUE "
                              f"WHEN {exact_ok} THEN {exact_cmp} "
                              f"ELSE {dbl_close} END)")
@@ -418,6 +457,7 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
                     dbl_close = f"(({n_dbl_o}) IS NOT DISTINCT FROM ({t_dbl_eff}))"
                     close = (f"(CASE WHEN {both_same} THEN TRUE "
                              f"WHEN {both_canon} THEN FALSE "
+                             f"WHEN {t_far_o} THEN FALSE "
                              f"ELSE {dbl_close} END)")
             else:
                 # Approximate numeric column: compare as DOUBLE, tolerate a tiny relative epsilon
@@ -438,8 +478,9 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
         if diff_expr is not None:
             n_diff = uniq(f"差值_{la}")
             out_cols.append(f"{diff_expr} AS {qi(n_diff)}")
-        flag = f"__diff_{i}"
-        out_cols.append(f"(L.__lp IS NOT NULL AND R.__rp IS NOT NULL AND NOT COALESCE({eq}, FALSE)) AS {qi(flag)}")
+        flag = uniq(f"__diff_{i}")
+        out_cols.append(f"(L.{lp_flag} IS NOT NULL AND R.{rp_flag} IS NOT NULL AND "
+                        f"NOT COALESCE({eq}, FALSE)) AS {qi(flag)}")
         highlight[n_left] = flag
         highlight[n_right] = flag
         hidden.add(flag)
@@ -456,8 +497,8 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
                 sql = f"(SELECT *, {', '.join(layer)} FROM {sql} __d{depth})"
         return f"SELECT *, TRUE AS {flag} FROM {sql} __s"
 
-    l_sel = _side_sql(lsql, l_layers, "__lp")
-    r_sel = _side_sql(rsql, r_layers, "__rp")
+    l_sel = _side_sql(lsql, l_layers, lp_flag)
+    r_sel = _side_sql(rsql, r_layers, rp_flag)
     sql = (f"WITH L AS ({l_sel}), "
            f"R AS ({r_sel})\n"
            f"SELECT {', '.join(out_cols)}\nFROM L FULL OUTER JOIN R ON {on}\n"
