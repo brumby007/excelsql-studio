@@ -199,7 +199,14 @@ class ImportDialog(QDialog):
                     errors.append(str(exc))
             prog.report(1.0, "工作簿信息读取完成")
 
-        run_task(self, "正在读取 Excel 工作簿信息", work, grace_ms=200)
+        res = run_task(self, "正在读取 Excel 工作簿信息", work, grace_ms=200)
+        if res.cancelled:
+            # Do not populate a half-read sheet list that the user could mistake for complete.
+            self.preview_label.setText("已取消读取工作簿信息，未列出任何工作表；请重新打开导入对话框。")
+            return
+        if res.error is not None:
+            QMessageBox.warning(self, "读取文件失败", str(res.error))
+            return
         for msg in errors:
             QMessageBox.warning(self, "读取文件失败", msg)
         for p, sheets in entries:

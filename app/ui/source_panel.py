@@ -384,6 +384,7 @@ class SourcePanel(QWidget):
             self,
             f"正在分析字段「{cname}」转换为 {target_label} …",
             lambda prog: self.engine.analyze_column_type(tname, cname, kind, progress=prog),
+            on_cancel=self.engine.interrupt,
         )
         if res.cancelled:
             self.statusMessage.emit(f"已取消更改字段类型：{cname}")
@@ -411,6 +412,7 @@ class SourcePanel(QWidget):
             self,
             f"正在转换字段「{cname}」：{coltypes.friendly_type(report.old_type)} → {coltypes.friendly_type(report.new_type)}",
             lambda prog: self.engine.change_column_type(tname, cname, kind, progress=prog),
+            on_cancel=self.engine.interrupt,
         )
         if res2.cancelled:
             self.statusMessage.emit(f"已取消更改字段类型：{cname}（数据未改动）")
@@ -440,8 +442,15 @@ class SourcePanel(QWidget):
                 f"{r.column}: {r.old_type} → {r.new_type}" + (f"（{r.failed:,} 个值置 NULL）" if r.failed else "")
                 for r in dlg.reports
             )
-            self.statusMessage.emit(f"✔ 已更改 {len(dlg.reports)} 个字段类型：{summary}")
+            if dlg.accepted_with_cancel:
+                self.statusMessage.emit(
+                    f"⚠ 已部分更改 {len(dlg.reports)} 个字段类型（其余字段因取消未处理）：{summary}"
+                )
+            else:
+                self.statusMessage.emit(f"✔ 已更改 {len(dlg.reports)} 个字段类型：{summary}")
             self._warn_broken_views(f"表「{tname}」的字段类型已更改")
+        elif dlg.accepted_with_cancel:
+            self.statusMessage.emit(f"已取消更改字段类型：表「{tname}」未改动")
 
     # ---------------------------------------------------------------- table operations
     def save_table_as_new_file(self, tname: str) -> None:
@@ -480,7 +489,7 @@ class SourcePanel(QWidget):
             )
             return tbl.num_rows
 
-        res = run_task(self, f"正在另存表「{tname}」", work)
+        res = run_task(self, f"正在另存表「{tname}」", work, on_cancel=self.engine.interrupt)
         if res.cancelled:
             self.statusMessage.emit(f"已取消另存表「{tname}」，未生成文件")
             return
@@ -562,6 +571,7 @@ class SourcePanel(QWidget):
             lambda prog: self.engine.write_back(
                 tname, escape_csv_formulas=self.escape_csv_on_write_back, progress=prog
             ),
+            on_cancel=self.engine.interrupt,
         )
         if res.cancelled:
             self.statusMessage.emit(f"已取消写回表「{tname}」（原文件未被修改）")
@@ -590,9 +600,14 @@ class SourcePanel(QWidget):
             self,
             f"正在从原文件重新加载表「{tname}」",
             lambda prog: self.engine.reload_source(tname, progress=prog),
+            on_cancel=self.engine.interrupt,
         )
         if res.cancelled:
-            self.statusMessage.emit(f"已取消重新加载表「{tname}」")
+            # Reloading is atomic (staging table), so the original table is unchanged;
+            # refresh anyway so the catalog never stays stale.
+            self.refresh()
+            self.catalogChanged.emit()
+            self.statusMessage.emit(f"已取消重新加载表「{tname}」（原表未改动）")
             return
         if res.error is not None:
             QMessageBox.critical(self, "重新加载失败", str(res.error))
@@ -639,9 +654,8 @@ class SourcePanel(QWidget):
             def work(prog) -> None:
                 for i, it in enumerate(items):
                     sub = prog.slice(i / max(1, n), (i + 1) / max(1, n))
-                    if it.table_name.upper() != tname.upper():
-                        self.engine.remove_table(tname)
-                        view_warnings.extend(self.engine.last_view_sync_warnings)
+                    # Create/replace the (possibly renamed) table first; add_source commits
+                    # atomically, so cancelling before it finishes leaves the old table intact.
                     self.engine.add_source(
                         it.path,
                         it.sheet,
@@ -653,12 +667,29 @@ class SourcePanel(QWidget):
                     )
                     view_warnings.extend(self.engine.last_view_sync_warnings)
                     override_warns.extend(self.engine.last_override_warnings)
+                    if it.table_name.upper() != tname.upper() and any(
+                        t.upper() == tname.upper() for t in self.engine.table_names()
+                    ):
+                        # Only remove the old table once its replacement exists.
+                        self.engine.remove_table(tname)
+                        view_warnings.extend(self.engine.last_view_sync_warnings)
 
-            res = run_task(self, f"正在按新选项重新导入表「{tname}」", work)
+            res = run_task(
+                self,
+                f"正在按新选项重新导入表「{tname}」",
+                work,
+                on_cancel=self.engine.interrupt,
+            )
             self.refresh()
             self.catalogChanged.emit()
             if res.cancelled:
-                self.statusMessage.emit(f"已取消重新导入表「{tname}」")
+                still_old = any(t.upper() == tname.upper() for t in self.engine.table_names())
+                if still_old:
+                    self.statusMessage.emit(f"已取消重新导入表「{tname}」（原表未改动）")
+                elif len(items) == 1:
+                    self.statusMessage.emit(f"已取消重新导入表「{tname}」（新表已建立）")
+                else:
+                    self.statusMessage.emit(f"已取消重新导入表「{tname}」（原表已由新表替换，其余工作表未处理）")
                 return
             if res.error is not None:
                 QMessageBox.critical(self, "重新导入失败", str(res.error))

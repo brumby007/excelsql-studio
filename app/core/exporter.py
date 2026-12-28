@@ -53,9 +53,22 @@ def _safe_sheet_name(name: str, used: set[str]) -> str:
 
 
 def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None) -> None:
+    """Write sheets to an .xlsx file atomically.
+
+    Data is written to a sibling temporary file first and only moved over ``path`` via
+    ``os.replace`` once the workbook has been closed successfully.  A cancelled or failed
+    export therefore never deletes or truncates an existing target file; only the
+    temporary file is removed.
+    """
     import xlsxwriter
 
-    wb = xlsxwriter.Workbook(path, {
+    tmp = f"{path}.~tmp.xlsx"
+    try:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    except OSError:
+        pass
+    wb = xlsxwriter.Workbook(tmp, {
         "constant_memory": True,
         "strings_to_numbers": False,
         "strings_to_formulas": False,
@@ -64,6 +77,7 @@ def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None)
         "default_date_format": "yyyy-mm-dd hh:mm:ss",
     })
     ok = False
+    closed = False
     try:
         f_head = wb.add_format({"bold": True, "bg_color": "#DDEBF7", "border": 1, "border_color": "#B4C6E7"})
         f_date = wb.add_format({"num_format": "yyyy-mm-dd"})
@@ -145,17 +159,21 @@ def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None)
             if tbl.num_rows == 0 and progress:
                 progress(done, total)
         wb.close()
+        closed = True
+        os.replace(tmp, path)
         ok = True
     finally:
         if not ok:
-            # Failure or user cancellation: release the file handle and never leave a partial file behind
+            # Failure or user cancellation: release the file handle and remove only the
+            # temporary file — the existing target file (if any) must stay untouched.
+            if not closed:
+                try:
+                    wb.close()
+                except Exception:  # noqa: BLE001
+                    pass
             try:
-                wb.close()
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
+                if os.path.exists(tmp):
+                    os.remove(tmp)
             except OSError:
                 pass
 
@@ -328,10 +346,9 @@ def write_back_excel(
             except Exception:  # noqa: BLE001
                 pass
         if sheet_names == [sheet] and path.lower().endswith(".xlsx"):
-            tmp = path + ".~tmp.xlsx"
+            # export_xlsx already writes to a temp file and atomically replaces `path`
             clean_headers = [h for h in headers]
-            export_xlsx(tmp, [SheetSpec(sheet, tbl, headers=clean_headers, above=above)], progress)
-            os.replace(tmp, path)
+            export_xlsx(path, [SheetSpec(sheet, tbl, headers=clean_headers, above=above)], progress)
             return
 
     wb = openpyxl.load_workbook(path, keep_vba=keep_vba)

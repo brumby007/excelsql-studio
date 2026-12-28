@@ -271,11 +271,20 @@ class Engine:
                 name = clean_name
             else:
                 name = self.unique_name(clean_name)
+            # Load into a private staging table first and apply remembered column types there.
+            # Only after everything succeeded (and the last cancellation check passed) is the
+            # staging table swapped in under the final name — cancelling at any point before
+            # the swap leaves the previous table, its data and its type overrides untouched.
+            staging = self.unique_name(f"__esql_stage_{name}")
             p.report(
                 0.80,
                 f"正在写入 DuckDB 表「{name}」（{ls.table.num_rows:,} 行 × {ls.table.num_columns} 列）…",
             )
-            self.put_arrow_table(name, ls.table, progress=p.slice(0.80, 0.90))
+            self.con.register("__load_tmp", ls.table)
+            try:
+                self.con.execute(f"CREATE OR REPLACE TABLE {qi(staging)} AS SELECT * FROM __load_tmp")
+            finally:
+                self.con.unregister("__load_tmp")
             col_orig_map = {
                 col.upper(): orig for col, orig in zip(ls.table.column_names, ls.original_names)
             }
@@ -293,23 +302,49 @@ class Engine:
                 ignored_trailing_cols=ls.ignored_trailing_cols,
                 ignored_stray_rows=ls.ignored_stray_rows,
             )
+            applied: dict[str, str] = {}
+            override_warns: list[str] = []
+            try:
+                if col_overrides:
+                    applied, override_warns = self._replay_col_overrides(
+                        staging,
+                        col_overrides,
+                        display_name=name,
+                        progress=p.slice(0.90, 0.995),
+                    )
+                # Last cancellation point: so far only the private staging table has changed.
+                p.check()
+            except BaseException:
+                try:
+                    self.con.execute(f"DROP TABLE IF EXISTS {qi(staging)}")
+                except Exception:  # noqa: BLE001 - best-effort cleanup of the staging table
+                    pass
+                raise
+            # Atomic commit: replace the visible table and its SourceInfo together.
+            broken_before = self._snapshot_broken_views()
+            self.con.execute(f"DROP TABLE IF EXISTS {qi(name)}")
+            self.con.execute(f"ALTER TABLE {qi(staging)} RENAME TO {qi(name)}")
+            info.col_overrides = applied
+            info.dirty = False
             self.sources[name.upper()] = info
-            self.last_override_warnings = []
-            if col_overrides:
-                self._apply_col_overrides(info, col_overrides, progress=p.slice(0.90, 0.995))
+            self.last_view_sync_warnings = self._newly_broken_views(broken_before)
+            self.last_override_warnings = override_warns
         p.report(1.0, f"表「{name}」已写入 DuckDB（{ls.table.num_rows:,} 行）")
         return info
 
-    def _apply_col_overrides(
-        self, info: SourceInfo, col_overrides: dict[str, str], progress: Progress | None = None
-    ) -> None:
-        """Re-apply remembered manual column types after (re)loading a source.
+    def _replay_col_overrides(
+        self,
+        table: str,
+        col_overrides: dict[str, str],
+        display_name: str | None = None,
+        progress: Progress | None = None,
+    ) -> tuple[dict[str, str], list[str]]:
+        """Re-apply remembered manual column types to ``table``.
 
         Values that no longer convert (e.g. new dirty rows added to the file externally)
-        become NULL; those failures are collected in ``last_override_warnings`` so the UI
-        can tell the user instead of silently dropping data."""
+        become NULL; those failures are returned so the UI can tell the user instead of
+        silently dropping data.  Returns ``(applied_overrides, warnings)``."""
         p = as_progress(progress)
-        warn_acc = list(self.last_view_sync_warnings)
         override_warns: list[str] = []
         applied: dict[str, str] = {}
         todo = [(c, k) for c, k in col_overrides.items() if k in coltypes.TARGETS]
@@ -317,24 +352,20 @@ class Engine:
             sub = p.slice(i / max(1, len(todo)), (i + 1) / max(1, len(todo)))
             sub.report(0.0, f"正在应用字段类型记忆：{col_u}")
             try:
-                rep = self.change_column_type(info.name, col_u, kind, progress=sub)
+                rep = self.change_column_type(table, col_u, kind, progress=sub)
             except OperationCancelled:
                 raise
             except Exception:  # noqa: BLE001 - column may no longer exist in the file
                 continue
             applied[rep.column.upper()] = kind
-            warn_acc.extend(self.last_view_sync_warnings)
             if rep.failed:
                 sample_txt = (
                     "（示例：" + "、".join(repr(x) for x in rep.samples[:3]) + "）" if rep.samples else ""
                 )
                 override_warns.append(
-                    f"{rep.table}.{rep.column}：{rep.failed:,} 个值无法转换为 {rep.new_type}，已置为 NULL{sample_txt}"
+                    f"{display_name or table}.{rep.column}：{rep.failed:,} 个值无法转换为 {rep.new_type}，已置为 NULL{sample_txt}"
                 )
-        info.col_overrides = applied
-        info.dirty = False
-        self.last_view_sync_warnings = list(dict.fromkeys(warn_acc))
-        self.last_override_warnings = override_warns
+        return applied, override_warns
 
     def put_arrow_table(self, name: str, tbl: pa.Table, progress: Progress | None = None) -> None:
         """Create or replace an in-memory DuckDB table from a PyArrow Table."""

@@ -57,6 +57,7 @@ class ColumnTypeDialog(QDialog):
         self.engine = engine
         self.table = table
         self.reports: list[ColumnTypeReport] = []
+        self.accepted_with_cancel = False
         self._combos: list[QComboBox] = []
         self._col_names: list[str] = []
         self._cur_types: list[str] = []
@@ -192,6 +193,7 @@ class ColumnTypeDialog(QDialog):
             f"正在分析字段「{cname}」转换为 {coltypes.TARGETS.get(kind, kind)} …",
             lambda prog: self.engine.analyze_column_type(self.table, cname, kind, progress=prog),
             grace_ms=150,
+            on_cancel=self.engine.interrupt,
         )
         if res.cancelled:
             self._set_preview(row, "已取消分析")
@@ -241,7 +243,12 @@ class ColumnTypeDialog(QDialog):
                     analyze_error.append(f"字段「{cname}」：{exc}")
                     return
 
-        res = run_task(self, f"正在检查 {n} 个字段的转换结果", analyze_all)
+        res = run_task(
+            self,
+            f"正在检查 {n} 个字段的转换结果",
+            analyze_all,
+            on_cancel=self.engine.interrupt,
+        )
         if res.cancelled:
             return
         if analyze_error:
@@ -274,6 +281,7 @@ class ColumnTypeDialog(QDialog):
         view_warns: list[str] = []
         new_reports: list[ColumnTypeReport] = []
         cancelled = False
+        self.accepted_with_cancel = False
 
         def apply_all(prog) -> None:
             nonlocal cancelled
@@ -294,7 +302,12 @@ class ColumnTypeDialog(QDialog):
                 if not coltypes.same_type(rep.old_type, rep.new_type):
                     new_reports.append(rep)
 
-        res2 = run_task(self, f"正在转换 {n} 个字段的数据类型", apply_all)
+        res2 = run_task(
+            self,
+            f"正在转换 {n} 个字段的数据类型",
+            apply_all,
+            on_cancel=self.engine.interrupt,
+        )
         self.reports.extend(new_reports)
         if res2.error is not None and not errors:
             errors.append(str(res2.error))

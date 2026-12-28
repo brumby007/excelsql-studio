@@ -77,6 +77,7 @@ class MainWindow(QMainWindow):
         self.workspace_path: str | None = None
         self.saved_compares: list[CompareSpec] = []
         self._worker: _QueryWorker | None = None
+        self._stop_requested = False
 
         self.setWindowTitle(f"ExcelSQL Studio v{__version__} — 离线 Excel 多表 SQL 比对与增删改工具 (Oracle 兼容)")
         self.resize(1360, 840)
@@ -306,16 +307,16 @@ class MainWindow(QMainWindow):
 
         res = run_task(self, f"正在导入 Excel → 写入 DuckDB（共 {n} 张表）", work)
         self._sync_catalog()
+        for info in imported:
+            self.result_area.append_log(f"已导入表「{info.name}」← {info.display_file}")
+        for err in errors:
+            QMessageBox.warning(self, "导入失败", err)
         if res.cancelled:
             self.status_msg.setText(f"已取消导入（已完成 {len(imported)}/{n} 张表）")
             return
         if res.error is not None:
             QMessageBox.critical(self, "导入失败", str(res.error))
             return
-        for info in imported:
-            self.result_area.append_log(f"已导入表「{info.name}」← {info.display_file}")
-        for err in errors:
-            QMessageBox.warning(self, "导入失败", err)
         if imported:
             self.status_msg.setText(f"✔ 成功导入 {len(imported)} 张表")
 
@@ -343,6 +344,7 @@ class MainWindow(QMainWindow):
             self,
             f"正在读取表「{tname}」的前 200 行…",
             lambda prog: self.engine.execute(f"SELECT * FROM {qi(tname)}", max_rows=200),
+            on_cancel=self.engine.interrupt,
         )
         if task.cancelled:
             self.status_msg.setText(f"已取消预览表「{tname}」")
@@ -377,6 +379,7 @@ class MainWindow(QMainWindow):
         self._worker.statementFinished.connect(self._on_statement_finished)
         self._worker.failed.connect(self._on_query_failed)
         self._worker.allDone.connect(self._on_all_queries_done)
+        self._stop_requested = False
         self._worker.start()
 
     def _set_running_ui(self, running: bool) -> None:
@@ -396,6 +399,7 @@ class MainWindow(QMainWindow):
         self.status_msg.setText(f"⏳ 正在执行 SQL… 已耗时 {el:.1f}s (按 Esc 取消)")
 
     def stop_running_query(self) -> None:
+        self._stop_requested = True
         self.engine.interrupt()
         self.status_msg.setText("⏹ 正在取消查询…")
 
@@ -431,12 +435,20 @@ class MainWindow(QMainWindow):
         ed = self.editor_area.current_editor()
         if ed and isinstance(err_line, int):
             ed.set_error_line(err_line)
+        stopped = self._stop_requested
+        self._stop_requested = False
+        if stopped and "取消" in msg:
+            # User pressed Esc / clicked stop: this is a deliberate cancellation, not an error.
+            self.result_area.append_log("⏹ 查询已取消（用户主动停止）")
+            self.status_msg.setText("⏹ 已取消查询")
+            return
         self.result_area.append_log(f"❌ 执行出错：{msg}")
         self.result_area.setCurrentIndex(0)
         self.status_msg.setText("❌ SQL 执行出错，请查看错误提示")
         QMessageBox.warning(self, "SQL 执行错误", msg)
 
     def _on_all_queries_done(self, total_elapsed: float) -> None:
+        self._stop_requested = False
         self._set_running_ui(False)
         self._sync_catalog()
         if self._worker and len(self._worker.statements) > 1:
@@ -582,7 +594,7 @@ class MainWindow(QMainWindow):
             prog.report(1.0, "工作区已写入磁盘")
             return derived_list, dirty_overrides
 
-        res = run_task(self, "正在保存工作区", work)
+        res = run_task(self, "正在保存工作区", work, on_cancel=self.engine.interrupt)
         if res.cancelled:
             self.status_msg.setText("已取消保存工作区（未写入文件）")
             return
@@ -720,19 +732,34 @@ class MainWindow(QMainWindow):
                 missing.append(f"视图 {v_item.get('name')}（依赖对象不存在）")
             prog.report(1.0, "工作区数据加载完成")
 
-        res = run_task(self, "正在打开工作区", work)
+        res = run_task(self, "正在打开工作区", work, on_cancel=self.engine.interrupt)
+        self._sync_catalog()
+        if res.cancelled or res.error is not None:
+            # The workspace was only partially loaded: never associate it with the target
+            # .esql file (otherwise a later Ctrl+S would overwrite the intact original with
+            # the incomplete state).  Scripts / compares / mode are kept as they were.
+            self.workspace_path = None
+            if res.cancelled:
+                self.status_msg.setText(
+                    f"已取消打开工作区（已加载 {len(loaded_src)}/{n_src} 个数据源；未与原文件关联，原文件未被修改）"
+                )
+                QMessageBox.warning(
+                    self,
+                    "工作区打开已取消",
+                    f"已取消打开工作区：仅加载了 {len(loaded_src)}/{n_src} 个数据源，"
+                    "当前工作区内容不完整且未与原工作区文件关联。\n\n"
+                    "原 .esql 文件未被修改；如需保存当前内容，将提示另存为新文件。"
+                    "建议重新打开原工作区以恢复完整状态。",
+                )
+            else:
+                self.status_msg.setText("打开工作区失败（未与原文件关联）")
+                QMessageBox.critical(self, "打开工作区失败", str(res.error))
+            return
         self.editor_area.load_scripts(ws.scripts)
         self.saved_compares = [CompareSpec.from_dict(d) for d in ws.compares]
         idx = 0 if ws.mode == "oracle" else 1
         self.mode_combo.setCurrentIndex(idx)
         self.workspace_path = path
-        self._sync_catalog()
-        if res.cancelled:
-            self.status_msg.setText(f"已取消打开工作区（已加载 {len(loaded_src)}/{n_src} 个数据源）")
-            return
-        if res.error is not None:
-            QMessageBox.critical(self, "打开工作区失败", str(res.error))
-            return
         if missing:
             QMessageBox.warning(self, "部分数据源未找到", "以下文件或表未能加载：\n" + "\n".join(missing))
         override_warns = list(dict.fromkeys(override_warns))

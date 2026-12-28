@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from ..core.compare import STATUS_COL, STATUSES, CompareResult
 from ..core.engine import Engine, EngineError, qi
 from ..core.exporter import SheetSpec, export_xlsx, save_table
+from ..core.progress import OperationCancelled
 from .progress_dialog import run_task
 from .theme import Colors, code_font
 
@@ -513,8 +514,16 @@ class ResultGridWidget(QWidget):
                     self.engine.con.execute(f"CREATE OR REPLACE TABLE {qi(tname)} AS SELECT * FROM __save_res")
                 finally:
                     self.engine.con.unregister("__save_res")
+            if prog.cancelled:
+                # Cancel arrived while the CREATE TABLE was running: roll the new table back
+                # so a cancelled action never leaves a table behind.
+                try:
+                    self.engine.remove_table(tname)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise OperationCancelled()
 
-        res = run_task(self, f"正在创建中间表「{tname}」", work)
+        res = run_task(self, f"正在创建中间表「{tname}」", work, on_cancel=self.engine.interrupt)
         if res.cancelled:
             return
         if res.error is not None:
@@ -583,7 +592,7 @@ class ResultGridWidget(QWidget):
                 )
             return total_rows
 
-        res = run_task(self, "正在导出查询结果", work)
+        res = run_task(self, "正在导出查询结果", work, on_cancel=self.engine.interrupt)
         if res.cancelled:
             return
         if res.error is not None:
@@ -645,7 +654,7 @@ class ResultGridWidget(QWidget):
                 ),
             )
 
-        res = run_task(self, "正在导出彩色比对报告", work)
+        res = run_task(self, "正在导出彩色比对报告", work, on_cancel=self.engine.interrupt)
         if res.cancelled:
             return
         if res.error is not None:

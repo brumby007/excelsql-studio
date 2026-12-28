@@ -286,10 +286,11 @@ def run_task(
     dlg.hide()
     dlg.deleteLater()
 
-    if worker.cancelled:
+    # A cancel request always wins: even if the worker fn did not notice the flag and
+    # returned a value (e.g. a query that could not be interrupted), the caller must not
+    # treat the result as a success.
+    if worker.cancelled or cancel_event.is_set():
         return TaskResult(False, cancelled=True)
     if worker.error is not None:
-        if cancel_event.is_set():
-            return TaskResult(False, cancelled=True)
         return TaskResult(False, error=worker.error)
     return TaskResult(True, value=worker.value)
