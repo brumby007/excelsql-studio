@@ -296,24 +296,24 @@ class SourcePanel(QWidget):
                 f"查看「{cname}」去重值 (DISTINCT)",
                 lambda: self.runSqlTemplateRequested.emit(f"SELECT DISTINCT {qc} FROM {qt} ORDER BY 1;"),
             )
-            menu.addSeparator()
-            cur_kind = ""
             ti_col = self._find_table_info(tname)
-            if ti_col:
+            if ti_col and ti_col.kind != "view":
+                menu.addSeparator()
+                cur_kind = ""
                 for cn, ct in ti_col.columns:
                     if cn.upper() == cname.upper():
                         cur_kind = coltypes.kind_of_duck_type(ct)
                         break
-            type_menu = menu.addMenu("🔢 更改字段类型")
-            for kind in coltypes.TARGET_ORDER:
-                label = coltypes.TARGETS[kind]
-                if kind == cur_kind:
-                    act_cur = type_menu.addAction(f"{label}（当前类型）")
-                    act_cur.setEnabled(False)
-                else:
-                    type_menu.addAction(label, lambda k=kind: self.apply_column_type(tname, cname, k))
-            type_menu.addSeparator()
-            type_menu.addAction("字段类型管理（一次改多列）…", lambda: self.manage_column_types(tname))
+                type_menu = menu.addMenu("🔢 更改字段类型")
+                for kind in coltypes.TARGET_ORDER:
+                    label = coltypes.TARGETS[kind]
+                    if kind == cur_kind:
+                        act_cur = type_menu.addAction(f"{label}（当前类型）")
+                        act_cur.setEnabled(False)
+                    else:
+                        type_menu.addAction(label, lambda k=kind: self.apply_column_type(tname, cname, k))
+                type_menu.addSeparator()
+                type_menu.addAction("字段类型管理（一次改多列）…", lambda: self.manage_column_types(tname))
             menu.exec(self.tree.viewport().mapToGlobal(pos))
             return
 
@@ -540,6 +540,14 @@ class SourcePanel(QWidget):
             self.engine.reload_source(tname)
             self.refresh()
             self.catalogChanged.emit()
+            override_warns = list(self.engine.last_override_warnings)
+            if override_warns:
+                QMessageBox.warning(
+                    self,
+                    "字段类型记忆提示",
+                    f"已按之前保存的字段类型重新转换表「{tname}」，以下值无法转换并已置为 NULL：\n"
+                    + "\n".join(override_warns),
+                )
             if self.engine.last_view_sync_warnings:
                 warn_names = self.engine.last_view_sync_warnings
                 QMessageBox.warning(
@@ -564,6 +572,7 @@ class SourcePanel(QWidget):
         )
         if dlg.exec() == ImportDialog.Accepted:
             view_warnings: list[str] = []
+            override_warns: list[str] = []
             kept_overrides = dict(src.col_overrides)
             for it in dlg.selected_items():
                 try:
@@ -574,10 +583,18 @@ class SourcePanel(QWidget):
                         it.path, it.sheet, it.table_name, it.options, replace=True, col_overrides=kept_overrides
                     )
                     view_warnings.extend(self.engine.last_view_sync_warnings)
+                    override_warns.extend(self.engine.last_override_warnings)
                 except Exception as exc:  # noqa: BLE001
                     QMessageBox.critical(self, "重新导入失败", str(exc))
             self.refresh()
             self.catalogChanged.emit()
+            if override_warns:
+                QMessageBox.warning(
+                    self,
+                    "字段类型记忆提示",
+                    f"表「{tname}」已按之前保存的字段类型重新转换，以下值无法转换并已置为 NULL：\n"
+                    + "\n".join(dict.fromkeys(override_warns)),
+                )
             view_warnings = list(dict.fromkeys(view_warnings))
             if view_warnings:
                 QMessageBox.warning(

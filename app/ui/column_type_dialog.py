@@ -242,6 +242,7 @@ class ColumnTypeDialog(QDialog):
                 return
 
         errors: list[str] = []
+        view_warns: list[str] = []
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             for _r, cname, kind in pending:
@@ -250,10 +251,14 @@ class ColumnTypeDialog(QDialog):
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{cname}: {exc}")
                     continue
+                view_warns.extend(self.engine.last_view_sync_warnings)
                 if not coltypes.same_type(rep.old_type, rep.new_type):
                     self.reports.append(rep)
         finally:
             QApplication.restoreOverrideCursor()
+        # Accumulate warnings from every column so an earlier column breaking a view is
+        # not overwritten by a later column's empty warning list.
+        self.engine.last_view_sync_warnings = list(dict.fromkeys(view_warns))
         if errors:
             QMessageBox.critical(self, "部分字段更改失败", "\n".join(errors))
         self.accept()

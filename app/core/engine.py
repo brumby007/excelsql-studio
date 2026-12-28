@@ -226,6 +226,9 @@ class Engine:
         self.mode = "oracle"
         self.sources: dict[str, SourceInfo] = {}   # key: upper(table name)
         self.last_view_sync_warnings: list[str] = []
+        # Messages about values that failed to convert while replaying remembered
+        # column types (reload / reconfigure / workspace reopen).
+        self.last_override_warnings: list[str] = []
         try:
             self.con.execute("SET preserve_insertion_order = true")
         except duckdb.Error:
@@ -281,13 +284,19 @@ class Engine:
                 ignored_stray_rows=ls.ignored_stray_rows,
             )
             self.sources[name.upper()] = info
+            self.last_override_warnings = []
             if col_overrides:
                 self._apply_col_overrides(info, col_overrides)
         return info
 
     def _apply_col_overrides(self, info: SourceInfo, col_overrides: dict[str, str]) -> None:
-        """Re-apply remembered manual column types after (re)loading a source."""
+        """Re-apply remembered manual column types after (re)loading a source.
+
+        Values that no longer convert (e.g. new dirty rows added to the file externally)
+        become NULL; those failures are collected in ``last_override_warnings`` so the UI
+        can tell the user instead of silently dropping data."""
         warn_acc = list(self.last_view_sync_warnings)
+        override_warns: list[str] = []
         applied: dict[str, str] = {}
         for col_u, kind in col_overrides.items():
             if kind not in coltypes.TARGETS:
@@ -298,9 +307,17 @@ class Engine:
                 continue
             applied[rep.column.upper()] = kind
             warn_acc.extend(self.last_view_sync_warnings)
+            if rep.failed:
+                sample_txt = (
+                    "（示例：" + "、".join(repr(x) for x in rep.samples[:3]) + "）" if rep.samples else ""
+                )
+                override_warns.append(
+                    f"{rep.table}.{rep.column}：{rep.failed:,} 个值无法转换为 {rep.new_type}，已置为 NULL{sample_txt}"
+                )
         info.col_overrides = applied
         info.dirty = False
         self.last_view_sync_warnings = list(dict.fromkeys(warn_acc))
+        self.last_override_warnings = override_warns
 
     def put_arrow_table(self, name: str, tbl: pa.Table) -> None:
         """Create or replace an in-memory DuckDB table from a PyArrow Table."""
@@ -344,11 +361,30 @@ class Engine:
                 return tmatch, c, ty
         raise EngineError(f"列名无效：{table}.{column}")
 
+    def _helper_col_name(self, table: str, base: str = "__esql_clean") -> str:
+        """Column name for the pre-cleaned helper column that cannot clash with table columns."""
+        rows = self.con.execute(
+            "SELECT column_name FROM duckdb_columns() "
+            "WHERE schema_name='main' AND NOT internal AND upper(table_name)=upper(?)",
+            [table],
+        ).fetchall()
+        used = {r[0].upper() for r in rows}
+        name, i = base, 1
+        while name.upper() in used:
+            i += 1
+            name = f"{base}_{i}"
+        return name
+
     def _plan_column_type(self, table: str, column: str, target: str):
-        """Resolve (actual_table, actual_col, old_type, target, effective_target, new_type, expr, notes)."""
+        """Resolve (actual_table, actual_col, old_type, target, effective_target, new_type, expr, notes,
+        from_sql, helper_col)."""
         if target not in coltypes.TARGETS:
             raise EngineError(f"不支持的目标类型：{target}")
         actual_table, actual_col, cur_type = self._resolve_column(table, column)
+        if any(v.upper() == actual_table.upper() for v, _ in self.user_views()):
+            raise EngineError(
+                f"视图「{actual_table}」不支持直接修改字段类型，请对源表或中间表操作（视图会随源表列类型自动更新）。"
+            )
         src_is_text = coltypes.is_text_type(cur_type)
         col_sql = qi(actual_col)
         notes: list[str] = []
@@ -368,9 +404,10 @@ class Engine:
             new_type = "BOOLEAN"
         else:  # DECIMAL: choose the smallest scale that holds every value exactly
             with self.lock:
-                val = self.con.execute(
+                rows = self.con.execute(
                     f"SELECT {coltypes.decimal_scale_sql(col_sql, src_is_text)} FROM {qi(actual_table)}"
-                ).fetchone()[0]
+                ).fetchall()
+            val = rows[0][0] if rows else None
             scale = int(val) if val is not None else 0
             if scale > 18:
                 notes.append(f"检测到小数位最多 {scale} 位（精确小数最多保留 18 位），已自动改用浮点 DOUBLE")
@@ -378,11 +415,59 @@ class Engine:
                 new_type = "DOUBLE"
             else:
                 new_type = f"DECIMAL(38,{scale})"
-        expr = coltypes.convert_sql(col_sql, src_is_text, eff_target, scale)
-        return actual_table, actual_col, cur_type, target, eff_target, new_type, expr, notes
+        # For text -> numeric, clean each value once in a subquery instead of repeating the
+        # cleaning expression in every CASE/regex branch (about 10x faster on 100k rows).
+        use_clean = src_is_text and target in coltypes.NUMERIC_TARGETS
+        helper = ""
+        from_sql = qi(actual_table)
+        if use_clean:
+            helper = self._helper_col_name(actual_table)
+            clean_ref = f"__esql_src.{qi(helper)}"
+            from_sql = (
+                f"(SELECT *, {coltypes.clean_text_sql(col_sql)} AS {qi(helper)} "
+                f"FROM {qi(actual_table)}) AS __esql_src"
+            )
+            expr = coltypes.convert_sql(clean_ref, src_is_text, eff_target, scale, clean_expr=clean_ref)
+        else:
+            expr = coltypes.convert_sql(col_sql, src_is_text, eff_target, scale)
+        return actual_table, actual_col, cur_type, target, eff_target, new_type, expr, notes, from_sql, helper
+
+    def _numeric_source_notes(self, qt: str, col_sql: str, cur_type: str, target: str) -> list[str]:
+        """Extra warnings when converting a non-text numeric column (rounding / truthiness)."""
+        if target not in ("INTEGER", "BOOLEAN"):
+            return []
+        if coltypes.kind_of_duck_type(cur_type) not in ("INTEGER", "DECIMAL", "DOUBLE"):
+            return []
+        notes: list[str] = []
+        if target == "INTEGER":
+            rows = self.con.execute(
+                f"SELECT count(*) FILTER (WHERE {col_sql} IS NOT NULL AND {col_sql} <> floor({col_sql}))::BIGINT, "
+                f"min(CAST({col_sql} AS VARCHAR)) FILTER (WHERE {col_sql} IS NOT NULL AND {col_sql} <> floor({col_sql})), "
+                f"min(CAST(round({col_sql}) AS VARCHAR)) FILTER (WHERE {col_sql} IS NOT NULL AND {col_sql} <> floor({col_sql})) "
+                f"FROM {qt}"
+            ).fetchall()
+            cnt, sample, rounded = rows[0] if rows else (0, None, None)
+            if cnt:
+                if isinstance(sample, str) and "." in sample:
+                    sample = sample.rstrip("0").rstrip(".")
+                ex = f"（如 {sample} → {rounded}）" if sample is not None else ""
+                notes.append(f"检测到 {int(cnt):,} 个非整数值，转换为整数时将四舍五入取整{ex}")
+        elif target == "BOOLEAN":
+            rows = self.con.execute(
+                f"SELECT count(*) FILTER (WHERE {col_sql} IS NOT NULL AND {col_sql} <> 0 AND {col_sql} <> 1)::BIGINT, "
+                f"min(CAST({col_sql} AS VARCHAR)) FILTER (WHERE {col_sql} IS NOT NULL AND {col_sql} <> 0 AND {col_sql} <> 1) "
+                f"FROM {qt}"
+            ).fetchall()
+            cnt, sample = rows[0] if rows else (0, None)
+            if cnt:
+                if isinstance(sample, str) and "." in sample:
+                    sample = sample.rstrip("0").rstrip(".")
+                ex = f"（如 {sample} → TRUE）" if sample is not None else ""
+                notes.append(f"检测到 {int(cnt):,} 个非 0/1 数值，转换为布尔时将按“非零为真”处理{ex}")
+        return notes
 
     def _analyze_plan(self, plan) -> ColumnTypeReport:
-        actual_table, actual_col, cur_type, target, _eff, new_type, expr, notes = plan
+        actual_table, actual_col, cur_type, target, _eff, new_type, expr, notes, from_sql, helper = plan
         src_is_text = coltypes.is_text_type(cur_type)
         qt, col_sql = qi(actual_table), qi(actual_col)
         if src_is_text:
@@ -392,26 +477,29 @@ class Engine:
             raw_ok = f"{col_sql} IS NOT NULL"
             raw_val = f"CAST({col_sql} AS VARCHAR)"
         with self.lock:
-            total, non_null, failed = self.con.execute(
+            rows = self.con.execute(
                 f"SELECT count(*)::BIGINT, count(*) FILTER (WHERE {raw_ok})::BIGINT, "
-                f"count(*) FILTER (WHERE {raw_ok} AND ({expr}) IS NULL)::BIGINT FROM {qt}"
-            ).fetchone()
+                f"count(*) FILTER (WHERE {raw_ok} AND ({expr}) IS NULL)::BIGINT FROM {from_sql}"
+            ).fetchall()
+            total, non_null, failed = rows[0] if rows else (0, 0, 0)
             samples: list[str] = []
             if failed:
                 rows = self.con.execute(
-                    f"SELECT DISTINCT {raw_val} FROM {qt} WHERE {raw_ok} AND ({expr}) IS NULL LIMIT 5"
+                    f"SELECT DISTINCT {raw_val} FROM {from_sql} WHERE {raw_ok} AND ({expr}) IS NULL LIMIT 5"
                 ).fetchall()
                 samples = [str(r[0]) for r in rows]
             leading_zero = 0
             leading_zero_sample = ""
             if src_is_text and target in coltypes.NUMERIC_TARGETS:
-                c = coltypes.clean_text_sql(col_sql)
+                c = f"__esql_src.{qi(helper)}" if helper else coltypes.clean_text_sql(col_sql)
                 lz = self.con.execute(
-                    f"SELECT count(*)::BIGINT, min({c}) FROM {qt} "
+                    f"SELECT count(*)::BIGINT, min({c}) FROM {from_sql} "
                     f"WHERE {c} IS NOT NULL AND regexp_matches({c}, '^[+-]?0[0-9]')"
-                ).fetchone()
+                ).fetchall()[0]
                 leading_zero = int(lz[0] or 0)
                 leading_zero_sample = str(lz[1]) if lz[1] else ""
+            if not src_is_text:
+                notes = list(notes) + self._numeric_source_notes(qt, col_sql, cur_type, target)
         return ColumnTypeReport(
             table=actual_table,
             column=actual_col,
@@ -440,16 +528,21 @@ class Engine:
         imported sources the chosen type is remembered in SourceInfo.col_overrides so it
         survives reload / workspace reopen, and the table is marked as modified."""
         with self.lock:
+            self.last_view_sync_warnings = []
             plan = self._plan_column_type(table, column, target)
             report = self._analyze_plan(plan)
-            actual_table, actual_col, cur_type, _target, _eff, new_type, expr, _notes = plan
+            actual_table, actual_col, cur_type, _target, _eff, new_type, expr, _notes, from_sql, helper = plan
             if coltypes.same_type(cur_type, new_type):
                 return report
             broken_before = self._snapshot_broken_views()
-            self.con.execute(
-                f"CREATE OR REPLACE TABLE {qi(actual_table)} AS "
-                f"SELECT * REPLACE (({expr}) AS {qi(actual_col)}) FROM {qi(actual_table)}"
-            )
+            exclude = f"* EXCLUDE ({qi(helper)}) REPLACE" if helper else "* REPLACE"
+            try:
+                self.con.execute(
+                    f"CREATE OR REPLACE TABLE {qi(actual_table)} AS "
+                    f"SELECT {exclude} (({expr}) AS {qi(actual_col)}) FROM {from_sql}"
+                )
+            except duckdb.Error as exc:
+                raise EngineError(_friendly_error(str(exc))) from exc
             self.last_view_sync_warnings = self._newly_broken_views(broken_before)
             src = self.sources.get(actual_table.upper())
             if src is not None:
@@ -458,12 +551,22 @@ class Engine:
             return report
 
     def _broken_views(self) -> list[str]:
-        """Return names of user views that currently fail metadata binding (e.g. dropped base table/column)."""
+        """Return names of user views that currently fail to bind or to execute.
+
+        A cheap ``DESCRIBE`` catches missing tables/columns; but some breakages only
+        surface at execution time (e.g. a view ``WHERE a = 'x'`` after ``a`` became
+        INTEGER).  Those are detected with a one-row probe scan ``LIMIT 1``.
+        """
         bad: list[str] = []
         with self.lock:
             for vname, _ in self.user_views():
                 try:
                     self.con.execute(f"DESCRIBE SELECT * FROM {qi(vname)}").fetchall()
+                except Exception:  # noqa: BLE001
+                    bad.append(vname)
+                    continue
+                try:
+                    self.con.execute(f"SELECT * FROM {qi(vname)} LIMIT 1").fetchall()
                 except Exception:  # noqa: BLE001
                     bad.append(vname)
         return bad

@@ -576,6 +576,7 @@ class MainWindow(QMainWindow):
             self.engine.remove_table(t)
         self.engine.last_view_sync_warnings = []
         missing: list[str] = []
+        override_warns: list[str] = []
         for s in ws.sources:
             if not os.path.exists(s.path):
                 missing.append(s.path)
@@ -592,6 +593,8 @@ class MainWindow(QMainWindow):
                 if info.name in ws.dirty_overrides:
                     self.engine.put_arrow_table(info.name, decode_arrow_table(ws.dirty_overrides[info.name]))
                     info.dirty = True
+                else:
+                    override_warns.extend(self.engine.last_override_warnings)
             except Exception as exc:  # noqa: BLE001
                 missing.append(f"{s.path} ({exc})")
 
@@ -631,6 +634,14 @@ class MainWindow(QMainWindow):
         self._sync_catalog()
         if missing:
             QMessageBox.warning(self, "部分数据源未找到", "以下文件或表未能加载：\n" + "\n".join(missing))
+        override_warns = list(dict.fromkeys(override_warns))
+        if override_warns:
+            QMessageBox.warning(
+                self,
+                "字段类型记忆提示",
+                "重新打开工作区时已按保存的字段类型重新转换数据，以下值无法转换并已置为 NULL：\n"
+                + "\n".join(override_warns),
+            )
         self.status_msg.setText(f"✔ 已加载工作区：{os.path.basename(path)}")
 
     def import_sql_file(self) -> None:

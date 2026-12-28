@@ -64,12 +64,27 @@ def same_type(a: str, b: str) -> bool:
 
 
 def clean_text_sql(expr: str) -> str:
-    """Trimmed text with full-width digits, thousand separators and currency marks removed; '' -> NULL."""
+    """Normalise numeric text; '' -> NULL.
+
+    Full-width digits/signs are converted to half-width.  Currency symbols and the
+    Chinese unit marks 元/圆 are only stripped at the *ends* of the value ("¥1,000",
+    "12.5元"), never from the middle - otherwise dirty values such as '1元2' or
+    '1$2' would be silently glued into 12/23.  Thousand separators (comma or space)
+    are removed only when the whole string follows digit-grouping rules
+    ('1,234.50', '1 234'); anything else is returned untouched so that the strict
+    numeric regexes reject it and the caller reports it as a failed value.
+    """
+    t = f"trim(translate(CAST({expr} AS VARCHAR), '{_FW_FROM}', '{_FW_TO}'))"
+    s = (
+        f"trim(regexp_replace(regexp_replace({t}, '^[¥￥$]+\\s*', ''), "
+        f"'\\s*[元圆¥￥$]+$', ''))"
+    )
+    grouped = r"^[+-]?[0-9]{1,3}([ ,][0-9]{3})+(\.[0-9]+)?([eE][+-]?[0-9]+)?$"
     return (
-        "nullif(regexp_replace(trim(translate(CAST({e} AS VARCHAR), "
-        "'{fw_from}', '{fw_to}')), "
-        "'[\\s,¥￥$元圆]', '', 'g'), '')"
-    ).format(e=expr, fw_from=_FW_FROM, fw_to=_FW_TO)
+        "CASE WHEN {s} = '' THEN NULL "
+        "WHEN regexp_matches({s}, '{grouped}') THEN regexp_replace({s}, '[ ,]', '', 'g') "
+        "ELSE {s} END"
+    ).format(s=s, grouped=grouped)
 
 
 def clean_date_sql(expr: str) -> str:
@@ -80,24 +95,47 @@ def clean_date_sql(expr: str) -> str:
 
 
 def decimal_scale_sql(expr: str, src_is_text: bool) -> str:
-    """SQL aggregate returning the max number of fractional digits needed (NULL when nothing parses)."""
+    """SQL aggregate returning the max number of fractional digits needed (NULL when nothing parses).
+
+    Scientific notation ('1e-19', '1.50e-3') is handled analytically from the mantissa and
+    exponent instead of being rounded through DECIMAL(38,18) - the old approach turned
+    '1e-19' into 0.000000000000000000 and silently picked scale 0.
+    """
     c = clean_text_sql(expr) if src_is_text else f"nullif(trim(CAST({expr} AS VARCHAR)), '')"
-    s18 = f"CAST(TRY_CAST({c} AS DECIMAL(38, 18)) AS VARCHAR)"
+    low = f"lower({c})"
+    mant = f"split_part({low}, 'e', 1)"
+    exp_raw = f"split_part({low}, 'e', 2)"
+    exp = (
+        f"coalesce(TRY_CAST({exp_raw} AS INTEGER), "
+        f"CASE WHEN {exp_raw} LIKE '-%' THEN -999999 ELSE 999999 END)"
+    )
     return (
         "max(CASE WHEN {c} IS NULL THEN NULL "
         "WHEN regexp_matches({c}, '^[+-]?[0-9]+(\\.[0-9]+)?$') THEN coalesce(length(split_part({c}, '.', 2)), 0) "
-        "ELSE length(rtrim(split_part({s18}, '.', 2), '0')) END)"
-    ).format(c=c, s18=s18)
+        "WHEN regexp_matches({c}, '^[+-]?[0-9]+(\\.[0-9]+)?[eE][+-]?[0-9]+$') THEN "
+        "greatest(0, length(rtrim(split_part({mant}, '.', 2), '0')) - {exp}) "
+        "ELSE NULL END)"
+    ).format(c=c, mant=mant, exp=exp)
 
 
-def convert_sql(expr: str, src_is_text: bool, target: str, scale: int | None = None) -> str:
-    """DuckDB expression converting `expr` to `target` (TRY_CAST based, never raises)."""
+def convert_sql(
+    expr: str,
+    src_is_text: bool,
+    target: str,
+    scale: int | None = None,
+    clean_expr: str | None = None,
+) -> str:
+    """DuckDB expression converting `expr` to `target` (TRY_CAST based, never raises).
+
+    ``clean_expr`` lets the engine pass an already-cleaned column reference (computed once
+    in a subquery) instead of re-evaluating ``clean_text_sql(expr)`` in every branch.
+    """
     if target == "TEXT":
         return f"CAST({expr} AS VARCHAR)"
 
     if src_is_text:
+        c = clean_expr if clean_expr is not None else clean_text_sql(expr)
         if target == "INTEGER":
-            c = clean_text_sql(expr)
             return (
                 f"CASE WHEN {c} IS NULL THEN NULL "
                 f"WHEN regexp_matches({c}, '^[+-]?[0-9]+(\\.[0]+)?$') THEN TRY_CAST({c} AS BIGINT) "
@@ -107,10 +145,8 @@ def convert_sql(expr: str, src_is_text: bool, target: str, scale: int | None = N
                 f"ELSE NULL END"
             )
         if target == "DECIMAL":
-            c = clean_text_sql(expr)
             return f"TRY_CAST({c} AS DECIMAL(38, {int(scale or 0)}))"
         if target == "DOUBLE":
-            c = clean_text_sql(expr)
             return f"TRY_CAST({c} AS DOUBLE)"
         if target == "DATE":
             d = clean_date_sql(expr)
