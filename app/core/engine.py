@@ -15,6 +15,7 @@ import pyarrow as pa
 import sqlglot
 from sqlglot import exp
 
+from . import coltypes
 from .dialect import TranspileError, install_oracle_functions, split_statements, to_duckdb
 from .loader import CSV_EXT, EXCEL_EXT, LoadError, LoadOptions, load_sheet
 
@@ -127,6 +128,9 @@ class SourceInfo:
     csv_delimiter: str = ","
     ignored_trailing_cols: int = 0
     ignored_stray_rows: int = 0
+    # Manual column type overrides chosen by the user, {COLUMN_UPPER: target kind}.
+    # Kept across reload / reconfigure / workspace save so the chosen type sticks.
+    col_overrides: dict[str, str] = field(default_factory=dict)
 
     @property
     def display_file(self) -> str:
@@ -147,6 +151,24 @@ class TableInfo:
     rows: int
     columns: list[tuple[str, str]]  # (name, duckdb type)
     source: SourceInfo | None = None
+
+
+@dataclass
+class ColumnTypeReport:
+    """Result of analysing / applying a column type change."""
+    table: str
+    column: str
+    old_type: str                   # DuckDB type before the change
+    new_type: str                   # concrete DuckDB type after the change
+    target: str                     # requested kind (coltypes.TARGETS key)
+    total: int = 0                  # rows in table
+    non_null: int = 0               # rows with a non-blank value
+    converted: int = 0              # non-blank rows converted successfully
+    failed: int = 0                 # non-blank rows that could not be converted (become NULL)
+    samples: list[str] = field(default_factory=list)   # sample unconvertible raw values
+    leading_zero: int = 0           # text->number: values starting with 0 (leading zeros lost)
+    leading_zero_sample: str = ""
+    notes: list[str] = field(default_factory=list)     # extra hints (e.g. DECIMAL->DOUBLE fallback)
 
 
 @dataclass
@@ -220,7 +242,15 @@ class Engine:
             n = f"{base}_{k}"
         return n
 
-    def add_source(self, path: str, sheet: str, name: str, opts: LoadOptions, replace: bool = False) -> SourceInfo:
+    def add_source(
+        self,
+        path: str,
+        sheet: str,
+        name: str,
+        opts: LoadOptions,
+        replace: bool = False,
+        col_overrides: dict[str, str] | None = None,
+    ) -> SourceInfo:
         ls = load_sheet(path, sheet, opts)
         if ls.table.num_columns == 0:
             raise LoadError(f"工作表没有数据：{os.path.basename(path)} {sheet}")
@@ -251,7 +281,26 @@ class Engine:
                 ignored_stray_rows=ls.ignored_stray_rows,
             )
             self.sources[name.upper()] = info
+            if col_overrides:
+                self._apply_col_overrides(info, col_overrides)
         return info
+
+    def _apply_col_overrides(self, info: SourceInfo, col_overrides: dict[str, str]) -> None:
+        """Re-apply remembered manual column types after (re)loading a source."""
+        warn_acc = list(self.last_view_sync_warnings)
+        applied: dict[str, str] = {}
+        for col_u, kind in col_overrides.items():
+            if kind not in coltypes.TARGETS:
+                continue
+            try:
+                rep = self.change_column_type(info.name, col_u, kind)
+            except Exception:  # noqa: BLE001 - column may no longer exist in the file
+                continue
+            applied[rep.column.upper()] = kind
+            warn_acc.extend(self.last_view_sync_warnings)
+        info.col_overrides = applied
+        info.dirty = False
+        self.last_view_sync_warnings = list(dict.fromkeys(warn_acc))
 
     def put_arrow_table(self, name: str, tbl: pa.Table) -> None:
         """Create or replace an in-memory DuckDB table from a PyArrow Table."""
@@ -269,7 +318,144 @@ class Engine:
 
     def reload_source(self, name: str) -> SourceInfo:
         src = self.sources[name.upper()]
-        return self.add_source(src.path, src.sheet, src.name, src.options, replace=True)
+        return self.add_source(
+            src.path, src.sheet, src.name, src.options, replace=True, col_overrides=dict(src.col_overrides)
+        )
+
+    # ------------------------------------------------------------------ column types
+    def _resolve_column(self, table: str, column: str) -> tuple[str, str, str]:
+        """Return (actual_table_name, actual_column_name, duckdb_type) case-insensitively."""
+        with self.lock:
+            rows = self.con.execute(
+                "SELECT table_name, column_name, data_type FROM duckdb_columns() "
+                "WHERE schema_name='main' AND NOT internal"
+            ).fetchall()
+        tu, cu = table.upper(), column.upper()
+        tmatch: str | None = None
+        cols: list[tuple[str, str]] = []
+        for t, c, ty in rows:
+            if t.upper() == tu:
+                tmatch = t
+                cols.append((c, ty))
+        if tmatch is None:
+            raise EngineError(f"表或视图不存在：{table}")
+        for c, ty in cols:
+            if c.upper() == cu:
+                return tmatch, c, ty
+        raise EngineError(f"列名无效：{table}.{column}")
+
+    def _plan_column_type(self, table: str, column: str, target: str):
+        """Resolve (actual_table, actual_col, old_type, target, effective_target, new_type, expr, notes)."""
+        if target not in coltypes.TARGETS:
+            raise EngineError(f"不支持的目标类型：{target}")
+        actual_table, actual_col, cur_type = self._resolve_column(table, column)
+        src_is_text = coltypes.is_text_type(cur_type)
+        col_sql = qi(actual_col)
+        notes: list[str] = []
+        scale: int | None = None
+        eff_target = target
+        if target == "TEXT":
+            new_type = "VARCHAR"
+        elif target == "INTEGER":
+            new_type = "BIGINT"
+        elif target == "DOUBLE":
+            new_type = "DOUBLE"
+        elif target == "DATE":
+            new_type = "DATE"
+        elif target == "TIMESTAMP":
+            new_type = "TIMESTAMP"
+        elif target == "BOOLEAN":
+            new_type = "BOOLEAN"
+        else:  # DECIMAL: choose the smallest scale that holds every value exactly
+            with self.lock:
+                val = self.con.execute(
+                    f"SELECT {coltypes.decimal_scale_sql(col_sql, src_is_text)} FROM {qi(actual_table)}"
+                ).fetchone()[0]
+            scale = int(val) if val is not None else 0
+            if scale > 18:
+                notes.append(f"检测到小数位最多 {scale} 位（精确小数最多保留 18 位），已自动改用浮点 DOUBLE")
+                eff_target = "DOUBLE"
+                new_type = "DOUBLE"
+            else:
+                new_type = f"DECIMAL(38,{scale})"
+        expr = coltypes.convert_sql(col_sql, src_is_text, eff_target, scale)
+        return actual_table, actual_col, cur_type, target, eff_target, new_type, expr, notes
+
+    def _analyze_plan(self, plan) -> ColumnTypeReport:
+        actual_table, actual_col, cur_type, target, _eff, new_type, expr, notes = plan
+        src_is_text = coltypes.is_text_type(cur_type)
+        qt, col_sql = qi(actual_table), qi(actual_col)
+        if src_is_text:
+            raw_ok = f"nullif(trim(CAST({col_sql} AS VARCHAR)), '') IS NOT NULL"
+            raw_val = f"trim(CAST({col_sql} AS VARCHAR))"
+        else:
+            raw_ok = f"{col_sql} IS NOT NULL"
+            raw_val = f"CAST({col_sql} AS VARCHAR)"
+        with self.lock:
+            total, non_null, failed = self.con.execute(
+                f"SELECT count(*)::BIGINT, count(*) FILTER (WHERE {raw_ok})::BIGINT, "
+                f"count(*) FILTER (WHERE {raw_ok} AND ({expr}) IS NULL)::BIGINT FROM {qt}"
+            ).fetchone()
+            samples: list[str] = []
+            if failed:
+                rows = self.con.execute(
+                    f"SELECT DISTINCT {raw_val} FROM {qt} WHERE {raw_ok} AND ({expr}) IS NULL LIMIT 5"
+                ).fetchall()
+                samples = [str(r[0]) for r in rows]
+            leading_zero = 0
+            leading_zero_sample = ""
+            if src_is_text and target in coltypes.NUMERIC_TARGETS:
+                c = coltypes.clean_text_sql(col_sql)
+                lz = self.con.execute(
+                    f"SELECT count(*)::BIGINT, min({c}) FROM {qt} "
+                    f"WHERE {c} IS NOT NULL AND regexp_matches({c}, '^[+-]?0[0-9]')"
+                ).fetchone()
+                leading_zero = int(lz[0] or 0)
+                leading_zero_sample = str(lz[1]) if lz[1] else ""
+        return ColumnTypeReport(
+            table=actual_table,
+            column=actual_col,
+            old_type=cur_type,
+            new_type=new_type,
+            target=target,
+            total=int(total),
+            non_null=int(non_null),
+            converted=int(non_null) - int(failed),
+            failed=int(failed),
+            samples=samples,
+            leading_zero=leading_zero,
+            leading_zero_sample=leading_zero_sample,
+            notes=notes,
+        )
+
+    def analyze_column_type(self, table: str, column: str, target: str) -> ColumnTypeReport:
+        """Dry-run a column type change: report the target type and how many values fail to convert."""
+        with self.lock:
+            return self._analyze_plan(self._plan_column_type(table, column, target))
+
+    def change_column_type(self, table: str, column: str, target: str) -> ColumnTypeReport:
+        """Convert a column to `target` (text/integer/decimal/double/date/timestamp/boolean).
+
+        Unconvertible values become NULL (reported in the returned ColumnTypeReport).  For
+        imported sources the chosen type is remembered in SourceInfo.col_overrides so it
+        survives reload / workspace reopen, and the table is marked as modified."""
+        with self.lock:
+            plan = self._plan_column_type(table, column, target)
+            report = self._analyze_plan(plan)
+            actual_table, actual_col, cur_type, _target, _eff, new_type, expr, _notes = plan
+            if coltypes.same_type(cur_type, new_type):
+                return report
+            broken_before = self._snapshot_broken_views()
+            self.con.execute(
+                f"CREATE OR REPLACE TABLE {qi(actual_table)} AS "
+                f"SELECT * REPLACE (({expr}) AS {qi(actual_col)}) FROM {qi(actual_table)}"
+            )
+            self.last_view_sync_warnings = self._newly_broken_views(broken_before)
+            src = self.sources.get(actual_table.upper())
+            if src is not None:
+                src.col_overrides[actual_col.upper()] = target
+                src.dirty = True
+            return report
 
     def _broken_views(self) -> list[str]:
         """Return names of user views that currently fail metadata binding (e.g. dropped base table/column)."""

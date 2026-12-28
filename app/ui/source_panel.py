@@ -20,9 +20,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import coltypes
 from ..core.engine import Engine, EngineError, TableInfo, qi, sql_ident
 from ..core.exporter import FAST_WRITEBACK_THRESHOLD, save_table
 from ..core.loader import SUPPORTED_EXT, list_sheets
+from .column_type_dialog import ColumnTypeDialog, format_type_report
 from .import_dialog import ImportDialog
 
 
@@ -89,6 +91,7 @@ class SourcePanel(QWidget):
     insertSqlRequested = Signal(str)
     runSqlTemplateRequested = Signal(str)
     catalogChanged = Signal()
+    statusMessage = Signal(str)
 
     def __init__(self, engine: Engine, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -293,6 +296,24 @@ class SourcePanel(QWidget):
                 f"查看「{cname}」去重值 (DISTINCT)",
                 lambda: self.runSqlTemplateRequested.emit(f"SELECT DISTINCT {qc} FROM {qt} ORDER BY 1;"),
             )
+            menu.addSeparator()
+            cur_kind = ""
+            ti_col = self._find_table_info(tname)
+            if ti_col:
+                for cn, ct in ti_col.columns:
+                    if cn.upper() == cname.upper():
+                        cur_kind = coltypes.kind_of_duck_type(ct)
+                        break
+            type_menu = menu.addMenu("🔢 更改字段类型")
+            for kind in coltypes.TARGET_ORDER:
+                label = coltypes.TARGETS[kind]
+                if kind == cur_kind:
+                    act_cur = type_menu.addAction(f"{label}（当前类型）")
+                    act_cur.setEnabled(False)
+                else:
+                    type_menu.addAction(label, lambda k=kind: self.apply_column_type(tname, cname, k))
+            type_menu.addSeparator()
+            type_menu.addAction("字段类型管理（一次改多列）…", lambda: self.manage_column_types(tname))
             menu.exec(self.tree.viewport().mapToGlobal(pos))
             return
 
@@ -320,6 +341,8 @@ class SourcePanel(QWidget):
                     f"SELECT {c0}, COUNT(*) AS 笔数\nFROM {qt}\nGROUP BY {c0}\nORDER BY 笔数 DESC;"
                 ),
             )
+        if ti.kind != "view" and ti.columns:
+            menu.addAction("🧩 字段类型管理（文本转数值/日期等）…", lambda: self.manage_column_types(tname))
         menu.addSeparator()
 
         # Save-as & Write-back (explicit requirement #3: both write-back and save-as new file!)
@@ -341,6 +364,68 @@ class SourcePanel(QWidget):
             menu.addAction("✏️ 重命名表（如改为 A、B）…", lambda: self.rename_table_dialog(tname))
             menu.addAction("🗑 移除该表", lambda: self.remove_table_dialog(tname))
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    # ---------------------------------------------------------------- column types
+    def _warn_broken_views(self, action_text: str) -> None:
+        warn_names = self.engine.last_view_sync_warnings
+        if warn_names:
+            QMessageBox.warning(
+                self,
+                "依赖视图失效提示",
+                f"{action_text}，以下 {len(warn_names)} 个依赖它的视图因列结构变化当前已失效：\n"
+                + "、".join(warn_names),
+            )
+
+    def apply_column_type(self, tname: str, cname: str, kind: str) -> bool:
+        """Quick action from the column context menu: change one column's type."""
+        try:
+            report = self.engine.analyze_column_type(tname, cname, kind)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "更改字段类型失败", str(exc))
+            return False
+        if coltypes.same_type(report.old_type, report.new_type):
+            self.statusMessage.emit(
+                f"字段「{report.table}.{report.column}」已是 {coltypes.friendly_type(report.new_type)}，无需更改"
+            )
+            return False
+        if report.failed or report.leading_zero or report.notes:
+            ans = QMessageBox.question(
+                self,
+                "确认更改字段类型",
+                format_type_report(report) + "\n\n确定继续吗？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return False
+        try:
+            report = self.engine.change_column_type(tname, cname, kind)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "更改字段类型失败", str(exc))
+            return False
+        self.refresh()
+        self.catalogChanged.emit()
+        self.statusMessage.emit(
+            f"✔ 字段「{report.table}.{report.column}」类型已改为 {coltypes.friendly_type(report.new_type)}"
+            + (f"（{report.failed:,} 个值无法转换已置 NULL）" if report.failed else "")
+        )
+        self._warn_broken_views(f"字段「{report.table}.{report.column}」类型已更改")
+        return True
+
+    def manage_column_types(self, tname: str) -> None:
+        """Open the batch field-type dialog for a table."""
+        dlg = ColumnTypeDialog(self.engine, tname, self)
+        if dlg.exec() != ColumnTypeDialog.Accepted:
+            return
+        self.refresh()
+        self.catalogChanged.emit()
+        if dlg.reports:
+            summary = "；".join(
+                f"{r.column}: {r.old_type} → {r.new_type}" + (f"（{r.failed:,} 个值置 NULL）" if r.failed else "")
+                for r in dlg.reports
+            )
+            self.statusMessage.emit(f"✔ 已更改 {len(dlg.reports)} 个字段类型：{summary}")
+            self._warn_broken_views(f"表「{tname}」的字段类型已更改")
 
     # ---------------------------------------------------------------- table operations
     def save_table_as_new_file(self, tname: str) -> None:
@@ -479,12 +564,15 @@ class SourcePanel(QWidget):
         )
         if dlg.exec() == ImportDialog.Accepted:
             view_warnings: list[str] = []
+            kept_overrides = dict(src.col_overrides)
             for it in dlg.selected_items():
                 try:
                     if it.table_name.upper() != tname.upper():
                         self.engine.remove_table(tname)
                         view_warnings.extend(self.engine.last_view_sync_warnings)
-                    self.engine.add_source(it.path, it.sheet, it.table_name, it.options, replace=True)
+                    self.engine.add_source(
+                        it.path, it.sheet, it.table_name, it.options, replace=True, col_overrides=kept_overrides
+                    )
                     view_warnings.extend(self.engine.last_view_sync_warnings)
                 except Exception as exc:  # noqa: BLE001
                     QMessageBox.critical(self, "重新导入失败", str(exc))

@@ -31,6 +31,7 @@ class WorkspaceSource:
     sheet: str
     name: str
     options: dict
+    col_overrides: dict[str, str] = field(default_factory=dict)  # {COLUMN_UPPER: target kind}
 
 
 @dataclass
@@ -55,6 +56,7 @@ class Workspace:
                     "sheet": s.sheet,
                     "name": s.name,
                     "options": s.options,
+                    "col_overrides": s.col_overrides,
                 }
                 for s in self.sources
             ],
@@ -112,6 +114,11 @@ class Workspace:
             and isinstance(s.get("sheet", ""), str)
             and isinstance(s.get("name", ""), str)
             and isinstance(s.get("options", {}), dict)
+            and isinstance(s.get("col_overrides", {}), dict)
+            and all(
+                isinstance(k, str) and isinstance(v, str)
+                for k, v in s.get("col_overrides", {}).items()
+            )
             for s in raw_sources
         ):
             raise ValueError("工作区文件格式无效：sources 字段格式不正确")
@@ -131,7 +138,15 @@ class Workspace:
                 cand = os.path.normpath(os.path.join(base, s["relpath"]))
                 if os.path.exists(cand):
                     p = cand
-            ws.sources.append(WorkspaceSource(p, s.get("sheet", ""), s.get("name", ""), s.get("options", {})))
+            ws.sources.append(
+                WorkspaceSource(
+                    p,
+                    s.get("sheet", ""),
+                    s.get("name", ""),
+                    s.get("options", {}),
+                    dict(s.get("col_overrides", {})),
+                )
+            )
         return ws
 
 

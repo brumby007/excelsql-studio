@@ -95,6 +95,7 @@ class MainWindow(QMainWindow):
         self.source_panel.insertSqlRequested.connect(self._insert_into_editor)
         self.source_panel.runSqlTemplateRequested.connect(self._open_and_run_sql)
         self.source_panel.catalogChanged.connect(self._sync_catalog)
+        self.source_panel.statusMessage.connect(lambda msg: self.status_msg.setText(msg))
         main_split.addWidget(self.source_panel)
 
         right_split = QSplitter(Qt.Vertical, main_split)
@@ -509,6 +510,7 @@ class MainWindow(QMainWindow):
                     sheet=ti.source.sheet,
                     name=ti.name,
                     options=ti.source.options.to_dict(),
+                    col_overrides=dict(ti.source.col_overrides),
                 )
                 for ti in all_tables
                 if ti.source is not None
@@ -579,7 +581,14 @@ class MainWindow(QMainWindow):
                 missing.append(s.path)
                 continue
             try:
-                info = self.engine.add_source(s.path, s.sheet, s.name, LoadOptions.from_dict(s.options), replace=True)
+                info = self.engine.add_source(
+                    s.path,
+                    s.sheet,
+                    s.name,
+                    LoadOptions.from_dict(s.options),
+                    replace=True,
+                    col_overrides=s.col_overrides,
+                )
                 if info.name in ws.dirty_overrides:
                     self.engine.put_arrow_table(info.name, decode_arrow_table(ws.dirty_overrides[info.name]))
                     info.dirty = True
