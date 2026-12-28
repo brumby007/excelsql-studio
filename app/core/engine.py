@@ -18,6 +18,7 @@ from sqlglot import exp
 from . import coltypes
 from .dialect import TranspileError, install_oracle_functions, split_statements, to_duckdb
 from .loader import CSV_EXT, EXCEL_EXT, LoadError, LoadOptions, load_sheet
+from .progress import OperationCancelled, Progress, as_progress
 
 ROW_KINDS = {"SELECT", "EXPLAIN", "PRAGMA", "SHOW", "CALL", "RELATION", "EXECUTE"}
 RESERVED_TABLES = {"DUAL"}
@@ -253,10 +254,15 @@ class Engine:
         opts: LoadOptions,
         replace: bool = False,
         col_overrides: dict[str, str] | None = None,
+        progress: Progress | None = None,
     ) -> SourceInfo:
-        ls = load_sheet(path, sheet, opts)
+        p = as_progress(progress)
+        p.report(0.0, f"正在读取 {os.path.basename(path)} …")
+        ls = load_sheet(path, sheet, opts, progress=p.slice(0.0, 0.78))
         if ls.table.num_columns == 0:
             raise LoadError(f"工作表没有数据：{os.path.basename(path)} {sheet}")
+        # Cancelling before the table is created leaves no partial table behind.
+        p.check()
         with self.lock:
             clean_name = (name or "T").strip() or "T"
             if replace:
@@ -265,7 +271,11 @@ class Engine:
                 name = clean_name
             else:
                 name = self.unique_name(clean_name)
-            self.put_arrow_table(name, ls.table)
+            p.report(
+                0.80,
+                f"正在写入 DuckDB 表「{name}」（{ls.table.num_rows:,} 行 × {ls.table.num_columns} 列）…",
+            )
+            self.put_arrow_table(name, ls.table, progress=p.slice(0.80, 0.90))
             col_orig_map = {
                 col.upper(): orig for col, orig in zip(ls.table.column_names, ls.original_names)
             }
@@ -286,23 +296,30 @@ class Engine:
             self.sources[name.upper()] = info
             self.last_override_warnings = []
             if col_overrides:
-                self._apply_col_overrides(info, col_overrides)
+                self._apply_col_overrides(info, col_overrides, progress=p.slice(0.90, 0.995))
+        p.report(1.0, f"表「{name}」已写入 DuckDB（{ls.table.num_rows:,} 行）")
         return info
 
-    def _apply_col_overrides(self, info: SourceInfo, col_overrides: dict[str, str]) -> None:
+    def _apply_col_overrides(
+        self, info: SourceInfo, col_overrides: dict[str, str], progress: Progress | None = None
+    ) -> None:
         """Re-apply remembered manual column types after (re)loading a source.
 
         Values that no longer convert (e.g. new dirty rows added to the file externally)
         become NULL; those failures are collected in ``last_override_warnings`` so the UI
         can tell the user instead of silently dropping data."""
+        p = as_progress(progress)
         warn_acc = list(self.last_view_sync_warnings)
         override_warns: list[str] = []
         applied: dict[str, str] = {}
-        for col_u, kind in col_overrides.items():
-            if kind not in coltypes.TARGETS:
-                continue
+        todo = [(c, k) for c, k in col_overrides.items() if k in coltypes.TARGETS]
+        for i, (col_u, kind) in enumerate(todo):
+            sub = p.slice(i / max(1, len(todo)), (i + 1) / max(1, len(todo)))
+            sub.report(0.0, f"正在应用字段类型记忆：{col_u}")
             try:
-                rep = self.change_column_type(info.name, col_u, kind)
+                rep = self.change_column_type(info.name, col_u, kind, progress=sub)
+            except OperationCancelled:
+                raise
             except Exception:  # noqa: BLE001 - column may no longer exist in the file
                 continue
             applied[rep.column.upper()] = kind
@@ -319,24 +336,36 @@ class Engine:
         self.last_view_sync_warnings = list(dict.fromkeys(warn_acc))
         self.last_override_warnings = override_warns
 
-    def put_arrow_table(self, name: str, tbl: pa.Table) -> None:
+    def put_arrow_table(self, name: str, tbl: pa.Table, progress: Progress | None = None) -> None:
         """Create or replace an in-memory DuckDB table from a PyArrow Table."""
+        p = as_progress(progress)
         if name.strip().upper() in RESERVED_TABLES:
             raise EngineError(f"不能覆盖系统保留表 {name}。")
+        p.report(0.0, f"正在将 {tbl.num_rows:,} 行数据注册到 DuckDB…")
+        p.check()
         with self.lock:
             broken_before = self._snapshot_broken_views()
             self.con.register("__load_tmp", tbl)
             try:
+                p.report(None, f"正在写入 DuckDB 表「{name}」（{tbl.num_rows:,} 行 × {tbl.num_columns} 列）…")
                 self.con.execute(f"CREATE OR REPLACE TABLE {qi(name)} AS SELECT * FROM __load_tmp")
             finally:
                 self.con.unregister("__load_tmp")
+            p.report(0.9, "正在检查依赖视图…")
             # Replacing an imported/reloaded source with a different column layout may break views
             self.last_view_sync_warnings = self._newly_broken_views(broken_before)
+        p.report(1.0, f"表「{name}」已写入 DuckDB")
 
-    def reload_source(self, name: str) -> SourceInfo:
+    def reload_source(self, name: str, progress: Progress | None = None) -> SourceInfo:
         src = self.sources[name.upper()]
         return self.add_source(
-            src.path, src.sheet, src.name, src.options, replace=True, col_overrides=dict(src.col_overrides)
+            src.path,
+            src.sheet,
+            src.name,
+            src.options,
+            replace=True,
+            col_overrides=dict(src.col_overrides),
+            progress=progress,
         )
 
     # ------------------------------------------------------------------ column types
@@ -375,9 +404,10 @@ class Engine:
             name = f"{base}_{i}"
         return name
 
-    def _plan_column_type(self, table: str, column: str, target: str):
+    def _plan_column_type(self, table: str, column: str, target: str, progress: Progress | None = None):
         """Resolve (actual_table, actual_col, old_type, target, effective_target, new_type, expr, notes,
         from_sql, helper_col)."""
+        p = as_progress(progress)
         if target not in coltypes.TARGETS:
             raise EngineError(f"不支持的目标类型：{target}")
         actual_table, actual_col, cur_type = self._resolve_column(table, column)
@@ -403,6 +433,7 @@ class Engine:
         elif target == "BOOLEAN":
             new_type = "BOOLEAN"
         else:  # DECIMAL: choose the smallest scale that holds every value exactly
+            p.report(None, f"正在扫描字段「{actual_col}」的小数位数…")
             with self.lock:
                 rows = self.con.execute(
                     f"SELECT {coltypes.decimal_scale_sql(col_sql, src_is_text)} FROM {qi(actual_table)}"
@@ -516,24 +547,44 @@ class Engine:
             notes=notes,
         )
 
-    def analyze_column_type(self, table: str, column: str, target: str) -> ColumnTypeReport:
+    def analyze_column_type(
+        self, table: str, column: str, target: str, progress: Progress | None = None
+    ) -> ColumnTypeReport:
         """Dry-run a column type change: report the target type and how many values fail to convert."""
+        p = as_progress(progress)
+        p.report(0.05, f"正在分析字段「{column}」转换为 {coltypes.TARGETS.get(target, target)} …")
+        p.check()
         with self.lock:
-            return self._analyze_plan(self._plan_column_type(table, column, target))
+            plan = self._plan_column_type(table, column, target, progress=p.slice(0.05, 0.5))
+            p.report(0.55, f"正在试算字段「{column}」的转换结果…")
+            rep = self._analyze_plan(plan)
+        p.report(1.0, f"字段「{column}」分析完成")
+        return rep
 
-    def change_column_type(self, table: str, column: str, target: str) -> ColumnTypeReport:
+    def change_column_type(
+        self, table: str, column: str, target: str, progress: Progress | None = None
+    ) -> ColumnTypeReport:
         """Convert a column to `target` (text/integer/decimal/double/date/timestamp/boolean).
 
         Unconvertible values become NULL (reported in the returned ColumnTypeReport).  For
         imported sources the chosen type is remembered in SourceInfo.col_overrides so it
         survives reload / workspace reopen, and the table is marked as modified."""
+        p = as_progress(progress)
+        p.report(0.02, f"正在分析字段「{column}」转换为 {coltypes.TARGETS.get(target, target)} …")
+        p.check()
         with self.lock:
             self.last_view_sync_warnings = []
-            plan = self._plan_column_type(table, column, target)
+            plan = self._plan_column_type(table, column, target, progress=p.slice(0.02, 0.4))
+            p.report(0.45, f"正在试算字段「{column}」的转换结果…")
             report = self._analyze_plan(plan)
             actual_table, actual_col, cur_type, _target, _eff, new_type, expr, _notes, from_sql, helper = plan
             if coltypes.same_type(cur_type, new_type):
+                p.report(1.0, f"字段「{column}」已是 {new_type}，无需转换")
                 return report
+            # Last safe cancellation point: once the table rewrite starts it runs to completion
+            # so the table and its recorded type override never get out of sync.
+            p.check()
+            p.report(None, f"正在转换字段「{column}」：{cur_type} → {new_type}（{report.total:,} 行）…")
             broken_before = self._snapshot_broken_views()
             exclude = f"* EXCLUDE ({qi(helper)}) REPLACE" if helper else "* REPLACE"
             try:
@@ -543,12 +594,14 @@ class Engine:
                 )
             except duckdb.Error as exc:
                 raise EngineError(_friendly_error(str(exc))) from exc
+            p.report(0.92, "正在检查依赖视图…")
             self.last_view_sync_warnings = self._newly_broken_views(broken_before)
             src = self.sources.get(actual_table.upper())
             if src is not None:
                 src.col_overrides[actual_col.upper()] = target
                 src.dirty = True
-            return report
+        p.report(1.0, f"字段「{column}」已转换为 {new_type}")
+        return report
 
     def _broken_views(self) -> list[str]:
         """Return names of user views that currently fail to bind or to execute.
@@ -1038,17 +1091,24 @@ class Engine:
         name: str,
         escape_csv_formulas: bool = False,
         allow_fast_fallback: bool = True,
+        progress: Progress | None = None,
     ) -> str:
         """Write the current table content back into its source file. Returns the backup path."""
+        p = as_progress(progress)
         src = self.sources.get(name.upper())
         if not src:
             raise EngineError(f"{name} 不是从文件导入的表，无法写回，请使用“另存为”。")
         ext = os.path.splitext(src.path)[1].lower()
         if ext not in (".xlsx", ".xlsm") and ext not in CSV_EXT:
             raise EngineError(f"{ext} 格式不支持直接写回，请使用“另存为”保存为 .xlsx。")
+        p.report(0.02, f"正在从 DuckDB 读取表「{src.name}」…")
+        p.check()
         tbl = self.query_arrow(f"SELECT * FROM {qi(src.name)}")
         orig_mtime = os.path.getmtime(src.path)
+        p.report(0.08, f"正在备份原文件（{tbl.num_rows:,} 行待写回）…")
+        p.check()
         backup = backup_file(src.path)
+        p.check()
         from .exporter import write_back_excel, write_csv
         from .loader import normalize_identifier
         orig_map: dict[str, str] = dict(src.col_orig_map)
@@ -1057,6 +1117,13 @@ class Engine:
                 orig_map.setdefault(normalize_identifier(o, "").upper(), o)
                 orig_map.setdefault(o.upper(), o)
         headers = [orig_map[col.upper()] if col.upper() in orig_map else col for col in tbl.column_names]
+        total_rows = max(1, tbl.num_rows)
+
+        def _cb(done: int, total: int) -> None:
+            frac = 0.12 + 0.86 * min(1.0, done / max(1, total))
+            p.report(frac, f"正在写回原文件：{done:,}/{total_rows:,} 行…")
+            p.check()
+
         try:
             if ext in CSV_EXT:
                 write_csv(
@@ -1067,6 +1134,7 @@ class Engine:
                     delimiter=src.csv_delimiter,
                     above=src.above,
                     escape_formulas=escape_csv_formulas,
+                    progress=_cb,
                 )
             else:
                 write_back_excel(
@@ -1075,6 +1143,7 @@ class Engine:
                     tbl,
                     headers,
                     src.above,
+                    progress=_cb,
                     allow_fast_fallback=allow_fast_fallback,
                 )
         except Exception:
@@ -1084,6 +1153,7 @@ class Engine:
                 except OSError:
                     pass
             raise
+        p.report(1.0, f"已写回 {tbl.num_rows:,} 行到原文件")
         src.file_mtime = os.path.getmtime(src.path)
         src.original_names = headers
         src.col_orig_map = {col.upper(): h for col, h in zip(tbl.column_names, headers)}

@@ -26,6 +26,7 @@ from ..core.exporter import FAST_WRITEBACK_THRESHOLD, save_table
 from ..core.loader import SUPPORTED_EXT, list_sheets
 from .column_type_dialog import ColumnTypeDialog, format_type_report
 from .import_dialog import ImportDialog
+from .progress_dialog import run_task
 
 
 def _short_type(duck_type: str) -> str:
@@ -378,11 +379,19 @@ class SourcePanel(QWidget):
 
     def apply_column_type(self, tname: str, cname: str, kind: str) -> bool:
         """Quick action from the column context menu: change one column's type."""
-        try:
-            report = self.engine.analyze_column_type(tname, cname, kind)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "更改字段类型失败", str(exc))
+        target_label = coltypes.TARGETS.get(kind, kind)
+        res = run_task(
+            self,
+            f"正在分析字段「{cname}」转换为 {target_label} …",
+            lambda prog: self.engine.analyze_column_type(tname, cname, kind, progress=prog),
+        )
+        if res.cancelled:
+            self.statusMessage.emit(f"已取消更改字段类型：{cname}")
             return False
+        if res.error is not None:
+            QMessageBox.critical(self, "更改字段类型失败", str(res.error))
+            return False
+        report = res.value
         if coltypes.same_type(report.old_type, report.new_type):
             self.statusMessage.emit(
                 f"字段「{report.table}.{report.column}」已是 {coltypes.friendly_type(report.new_type)}，无需更改"
@@ -398,11 +407,18 @@ class SourcePanel(QWidget):
             )
             if ans != QMessageBox.Yes:
                 return False
-        try:
-            report = self.engine.change_column_type(tname, cname, kind)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "更改字段类型失败", str(exc))
+        res2 = run_task(
+            self,
+            f"正在转换字段「{cname}」：{coltypes.friendly_type(report.old_type)} → {coltypes.friendly_type(report.new_type)}",
+            lambda prog: self.engine.change_column_type(tname, cname, kind, progress=prog),
+        )
+        if res2.cancelled:
+            self.statusMessage.emit(f"已取消更改字段类型：{cname}（数据未改动）")
             return False
+        if res2.error is not None:
+            QMessageBox.critical(self, "更改字段类型失败", str(res2.error))
+            return False
+        report = res2.value
         self.refresh()
         self.catalogChanged.emit()
         self.statusMessage.emit(
@@ -439,12 +455,39 @@ class SourcePanel(QWidget):
             return
         if not path.lower().endswith((".xlsx", ".csv")):
             path += ".csv" if "csv" in filt.lower() else ".xlsx"
-        try:
+        base = os.path.basename(path)
+
+        def work(prog) -> int:
+            prog.report(0.02, f"正在从 DuckDB 读取表「{tname}」…")
+            prog.check()
             tbl = self.engine.query_arrow(f"SELECT * FROM {qi(tname)}")
-            save_table(tbl, path, sheet_name=tname[:31], escape_csv_formulas=self.escape_csv_formulas)
-            QMessageBox.information(self, "另存为成功", f"已将「{tname}」（共 {tbl.num_rows:,} 行）保存至：\n{path}")
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "保存失败", str(exc))
+            total = max(1, tbl.num_rows)
+            prog.report(0.10, f"正在写入 {base}（{tbl.num_rows:,} 行 × {tbl.num_columns} 列）…")
+
+            def cb(done: int, tot: int) -> None:
+                prog.report(
+                    0.10 + 0.88 * min(1.0, done / max(1, tot)),
+                    f"正在写入 {base}：{done:,}/{total:,} 行…",
+                )
+                prog.check()
+
+            save_table(
+                tbl,
+                path,
+                sheet_name=tname[:31],
+                escape_csv_formulas=self.escape_csv_formulas,
+                progress=cb,
+            )
+            return tbl.num_rows
+
+        res = run_task(self, f"正在另存表「{tname}」", work)
+        if res.cancelled:
+            self.statusMessage.emit(f"已取消另存表「{tname}」，未生成文件")
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "保存失败", str(res.error))
+            return
+        QMessageBox.information(self, "另存为成功", f"已将「{tname}」（共 {res.value:,} 行）保存至：\n{path}")
 
     def write_back_to_source(self, tname: str) -> None:
         src = self.engine.sources.get(tname.upper())
@@ -513,18 +556,25 @@ class SourcePanel(QWidget):
         )
         if ans != QMessageBox.Yes:
             return
-        try:
-            backup_path = self.engine.write_back(
-                tname, escape_csv_formulas=self.escape_csv_on_write_back
-            )
-            self.refresh()
-            QMessageBox.information(
-                self,
-                "写回成功",
-                f"已成功写回原文件：\n{src.path}\n\n原文件备份已保存至：\n{backup_path}",
-            )
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "写回失败", str(exc))
+        res = run_task(
+            self,
+            f"正在写回原文件：{os.path.basename(src.path)}",
+            lambda prog: self.engine.write_back(
+                tname, escape_csv_formulas=self.escape_csv_on_write_back, progress=prog
+            ),
+        )
+        if res.cancelled:
+            self.statusMessage.emit(f"已取消写回表「{tname}」（原文件未被修改）")
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "写回失败", str(res.error))
+            return
+        self.refresh()
+        QMessageBox.information(
+            self,
+            "写回成功",
+            f"已成功写回原文件：\n{src.path}\n\n原文件备份已保存至：\n{res.value}",
+        )
 
     def reload_source_table(self, tname: str) -> None:
         src = self.engine.sources.get(tname.upper())
@@ -536,28 +586,35 @@ class SourcePanel(QWidget):
             )
             if ans != QMessageBox.Yes:
                 return
-        try:
-            self.engine.reload_source(tname)
-            self.refresh()
-            self.catalogChanged.emit()
-            override_warns = list(self.engine.last_override_warnings)
-            if override_warns:
-                QMessageBox.warning(
-                    self,
-                    "字段类型记忆提示",
-                    f"已按之前保存的字段类型重新转换表「{tname}」，以下值无法转换并已置为 NULL：\n"
-                    + "\n".join(override_warns),
-                )
-            if self.engine.last_view_sync_warnings:
-                warn_names = self.engine.last_view_sync_warnings
-                QMessageBox.warning(
-                    self,
-                    "依赖视图失效提示",
-                    f"已从原文件重新加载表「{tname}」，以下 {len(warn_names)} 个依赖它的视图因列结构变化当前已失效：\n"
-                    + "、".join(warn_names),
-                )
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "重新加载失败", str(exc))
+        res = run_task(
+            self,
+            f"正在从原文件重新加载表「{tname}」",
+            lambda prog: self.engine.reload_source(tname, progress=prog),
+        )
+        if res.cancelled:
+            self.statusMessage.emit(f"已取消重新加载表「{tname}」")
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "重新加载失败", str(res.error))
+            return
+        self.refresh()
+        self.catalogChanged.emit()
+        override_warns = list(self.engine.last_override_warnings)
+        if override_warns:
+            QMessageBox.warning(
+                self,
+                "字段类型记忆提示",
+                f"已按之前保存的字段类型重新转换表「{tname}」，以下值无法转换并已置为 NULL：\n"
+                + "\n".join(override_warns),
+            )
+        if self.engine.last_view_sync_warnings:
+            warn_names = self.engine.last_view_sync_warnings
+            QMessageBox.warning(
+                self,
+                "依赖视图失效提示",
+                f"已从原文件重新加载表「{tname}」，以下 {len(warn_names)} 个依赖它的视图因列结构变化当前已失效：\n"
+                + "、".join(warn_names),
+            )
 
     def reconfigure_source(self, tname: str) -> None:
         src = self.engine.sources.get(tname.upper())
@@ -571,23 +628,41 @@ class SourcePanel(QWidget):
             parent=self,
         )
         if dlg.exec() == ImportDialog.Accepted:
+            items = dlg.selected_items()
+            if not items:
+                return
             view_warnings: list[str] = []
             override_warns: list[str] = []
             kept_overrides = dict(src.col_overrides)
-            for it in dlg.selected_items():
-                try:
+            n = len(items)
+
+            def work(prog) -> None:
+                for i, it in enumerate(items):
+                    sub = prog.slice(i / max(1, n), (i + 1) / max(1, n))
                     if it.table_name.upper() != tname.upper():
                         self.engine.remove_table(tname)
                         view_warnings.extend(self.engine.last_view_sync_warnings)
                     self.engine.add_source(
-                        it.path, it.sheet, it.table_name, it.options, replace=True, col_overrides=kept_overrides
+                        it.path,
+                        it.sheet,
+                        it.table_name,
+                        it.options,
+                        replace=True,
+                        col_overrides=kept_overrides,
+                        progress=sub,
                     )
                     view_warnings.extend(self.engine.last_view_sync_warnings)
                     override_warns.extend(self.engine.last_override_warnings)
-                except Exception as exc:  # noqa: BLE001
-                    QMessageBox.critical(self, "重新导入失败", str(exc))
+
+            res = run_task(self, f"正在按新选项重新导入表「{tname}」", work)
             self.refresh()
             self.catalogChanged.emit()
+            if res.cancelled:
+                self.statusMessage.emit(f"已取消重新导入表「{tname}」")
+                return
+            if res.error is not None:
+                QMessageBox.critical(self, "重新导入失败", str(res.error))
+                return
             if override_warns:
                 QMessageBox.warning(
                     self,

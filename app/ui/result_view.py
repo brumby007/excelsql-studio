@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import decimal
+import os
 from typing import Callable
 
 import pyarrow as pa
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 from ..core.compare import STATUS_COL, STATUSES, CompareResult
 from ..core.engine import Engine, EngineError, qi
 from ..core.exporter import SheetSpec, export_xlsx, save_table
+from .progress_dialog import run_task
 from .theme import Colors, code_font
 
 
@@ -501,12 +503,23 @@ class ResultGridWidget(QWidget):
             return
         tname = name.strip()
         vis = self.model.visible_table()
-        with self.engine.lock:
-            self.engine.con.register("__save_res", vis)
-            try:
-                self.engine.con.execute(f"CREATE OR REPLACE TABLE {qi(tname)} AS SELECT * FROM __save_res")
-            finally:
-                self.engine.con.unregister("__save_res")
+
+        def work(prog) -> None:
+            prog.report(0.05, f"正在把 {vis.num_rows:,} 行写入 DuckDB 中间表「{tname}」…")
+            prog.check()
+            with self.engine.lock:
+                self.engine.con.register("__save_res", vis)
+                try:
+                    self.engine.con.execute(f"CREATE OR REPLACE TABLE {qi(tname)} AS SELECT * FROM __save_res")
+                finally:
+                    self.engine.con.unregister("__save_res")
+
+        res = run_task(self, f"正在创建中间表「{tname}」", work)
+        if res.cancelled:
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "创建中间表失败", str(res.error))
+            return
         self.tableCreated.emit()
         QMessageBox.information(self, "已创建中间表", f"中间表「{tname}」已创建（{vis.num_rows:,} 行），可在左侧列表中查看或用 SQL 继续查询。")
 
@@ -524,29 +537,59 @@ class ResultGridWidget(QWidget):
             return
         if not path.lower().endswith((".xlsx", ".csv")):
             path += ".csv" if "csv" in filt.lower() else ".xlsx"
-        try:
+        base = os.path.basename(path)
+        total_rows = self.model.rowCount()
+        # Grab model/UI state in the main thread; the worker only touches plain data.
+        full_tbl = self.model.full_table
+        vis_tbl = self.model.visible_table()
+        csv_safe = self.chk_csv_safe.isChecked()
+        highlight, hidden, status_col = self.highlight, self.hidden, self.status_col
+
+        def work(prog) -> int:
+            prog.report(0.02, f"正在准备导出数据（{total_rows:,} 行）…")
+            prog.check()
             if path.lower().endswith(".xlsx"):
                 export_xlsx(
                     path,
                     [
                         SheetSpec(
                             name="查询结果",
-                            table=self.model.full_table,
-                            highlight=self.highlight,
-                            hidden=self.hidden,
-                            status_col=self.status_col,
+                            table=full_tbl,
+                            highlight=highlight,
+                            hidden=hidden,
+                            status_col=status_col,
                         )
                     ],
+                    progress=lambda done, tot: (
+                        prog.report(
+                            0.08 + 0.88 * min(1.0, done / max(1, tot)),
+                            f"正在写入 {base}：{done:,}/{max(1, tot):,} 行…",
+                        ),
+                        prog.check(),
+                    ),
                 )
             else:
                 save_table(
-                    self.model.visible_table(),
+                    vis_tbl,
                     path,
-                    escape_csv_formulas=self.chk_csv_safe.isChecked(),
+                    escape_csv_formulas=csv_safe,
+                    progress=lambda done, tot: (
+                        prog.report(
+                            0.08 + 0.88 * min(1.0, done / max(1, tot)),
+                            f"正在写入 {base}：{done:,}/{max(1, tot):,} 行…",
+                        ),
+                        prog.check(),
+                    ),
                 )
-            QMessageBox.information(self, "导出成功", f"已导出 {self.model.rowCount():,} 行到：\n{path}")
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "导出失败", str(exc))
+            return total_rows
+
+        res = run_task(self, "正在导出查询结果", work)
+        if res.cancelled:
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "导出失败", str(res.error))
+            return
+        QMessageBox.information(self, "导出成功", f"已导出 {res.value:,} 行到：\n{path}")
 
     def export_compare_report(self) -> None:
         cr = self.compare_result
@@ -559,7 +602,12 @@ class ResultGridWidget(QWidget):
             return
         if not path.lower().endswith(".xlsx"):
             path += ".xlsx"
-        try:
+        base = os.path.basename(path)
+        total_rows = max(1, cr.table.num_rows * 2)
+
+        def work(prog) -> None:
+            prog.report(0.02, "正在整理差异明细…")
+            prog.check()
             summary_tbl = pa.table(
                 {
                     "比对分类": STATUSES + ["合计"],
@@ -584,14 +632,30 @@ class ResultGridWidget(QWidget):
                     status_col=STATUS_COL,
                 ),
             ]
-            export_xlsx(path, sheets)
-            QMessageBox.information(
-                self,
-                "比对报告已导出",
-                f"已生成多页彩色标注 Excel 比对报告（含汇总、差异明细与全量明细）：\n{path}",
+            prog.report(0.10, f"正在写入比对报告：{base}（共 {total_rows:,} 行数据）…")
+            export_xlsx(
+                path,
+                sheets,
+                progress=lambda done, tot: (
+                    prog.report(
+                        0.10 + 0.86 * min(1.0, done / max(1, tot)),
+                        f"正在写入 {base}：{done:,}/{max(1, tot):,} 行…",
+                    ),
+                    prog.check(),
+                ),
             )
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "导出失败", str(exc))
+
+        res = run_task(self, "正在导出彩色比对报告", work)
+        if res.cancelled:
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "导出失败", str(res.error))
+            return
+        QMessageBox.information(
+            self,
+            "比对报告已导出",
+            f"已生成多页彩色标注 Excel 比对报告（含汇总、差异明细与全量明细）：\n{path}",
+        )
 
 
 class ResultArea(QTabWidget):

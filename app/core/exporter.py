@@ -63,86 +63,101 @@ def export_xlsx(path: str, sheets: list[SheetSpec], progress: ProgressFn = None)
         "nan_inf_to_errors": True,
         "default_date_format": "yyyy-mm-dd hh:mm:ss",
     })
-    f_head = wb.add_format({"bold": True, "bg_color": "#DDEBF7", "border": 1, "border_color": "#B4C6E7"})
-    f_date = wb.add_format({"num_format": "yyyy-mm-dd"})
-    f_ts = wb.add_format({"num_format": "yyyy-mm-dd hh:mm:ss"})
-    f_diff = wb.add_format({"bg_color": "#FFC7CE", "font_color": "#9C0006"})
-    status_fmt = {
-        "一致": wb.add_format({"bg_color": "#C6EFCE", "font_color": "#006100"}),
-        "不一致": wb.add_format({"bg_color": "#FFC7CE", "font_color": "#9C0006"}),
-        "仅左表": wb.add_format({"bg_color": "#FFEB9C", "font_color": "#9C5700"}),
-        "仅右表": wb.add_format({"bg_color": "#BDD7EE", "font_color": "#1F4E78"}),
-    }
-    total = sum(s.table.num_rows for s in sheets) or 1
-    done = 0
-    used: set[str] = set()
-    for spec in sheets:
-        tbl = spec.table
-        names = tbl.column_names
-        visible = [i for i, n in enumerate(names) if n not in spec.hidden]
-        headers = spec.headers or names
-        flag_idx = {names.index(c): names.index(f) for c, f in spec.highlight.items() if c in names and f in names}
-        status_idx = names.index(spec.status_col) if spec.status_col in names else None
-        types = [tbl.schema.field(i).type for i in range(len(names))]
-        col_fmt = {}
-        for i in visible:
-            t = types[i]
-            if pa.types.is_date(t):
-                col_fmt[i] = f_date
-            elif pa.types.is_timestamp(t):
-                col_fmt[i] = f_ts
-        limit = EXCEL_MAX_ROWS - 1 - len(spec.above)
-        part, row_in_sheet, ws = 0, 0, None
+    ok = False
+    try:
+        f_head = wb.add_format({"bold": True, "bg_color": "#DDEBF7", "border": 1, "border_color": "#B4C6E7"})
+        f_date = wb.add_format({"num_format": "yyyy-mm-dd"})
+        f_ts = wb.add_format({"num_format": "yyyy-mm-dd hh:mm:ss"})
+        f_diff = wb.add_format({"bg_color": "#FFC7CE", "font_color": "#9C0006"})
+        status_fmt = {
+            "一致": wb.add_format({"bg_color": "#C6EFCE", "font_color": "#006100"}),
+            "不一致": wb.add_format({"bg_color": "#FFC7CE", "font_color": "#9C0006"}),
+            "仅左表": wb.add_format({"bg_color": "#FFEB9C", "font_color": "#9C5700"}),
+            "仅右表": wb.add_format({"bg_color": "#BDD7EE", "font_color": "#1F4E78"}),
+        }
+        total = sum(s.table.num_rows for s in sheets) or 1
+        done = 0
+        used: set[str] = set()
+        for spec in sheets:
+            tbl = spec.table
+            names = tbl.column_names
+            visible = [i for i, n in enumerate(names) if n not in spec.hidden]
+            headers = spec.headers or names
+            flag_idx = {names.index(c): names.index(f) for c, f in spec.highlight.items() if c in names and f in names}
+            status_idx = names.index(spec.status_col) if spec.status_col in names else None
+            types = [tbl.schema.field(i).type for i in range(len(names))]
+            col_fmt = {}
+            for i in visible:
+                t = types[i]
+                if pa.types.is_date(t):
+                    col_fmt[i] = f_date
+                elif pa.types.is_timestamp(t):
+                    col_fmt[i] = f_ts
+            limit = EXCEL_MAX_ROWS - 1 - len(spec.above)
+            part, row_in_sheet, ws = 0, 0, None
 
-        def new_sheet():
-            nonlocal ws, part, row_in_sheet
-            part += 1
-            ws = wb.add_worksheet(_safe_sheet_name(spec.name if part == 1 else f"{spec.name}_{part}", used))
-            r = 0
-            for above in spec.above:
-                ws.write_row(r, 0, [_py(v) for v in above])
-                r += 1
-            for out_c, i in enumerate(visible):
-                h_val = headers[i]
-                if h_val is None or h_val == "":
-                    ws.write_blank(r, out_c, None, f_head)
-                else:
-                    ws.write(r, out_c, h_val, f_head)
-                width = max(8, min(40, len(str(h_val or "")) * 2 + 2))
-                ws.set_column(out_c, out_c, width, col_fmt.get(i))
-            ws.freeze_panes(r + 1, 0)
-            row_in_sheet = r + 1
-
-        new_sheet()
-        for batch in tbl.to_batches(BATCH):
-            cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
-            for r in range(batch.num_rows):
-                if row_in_sheet - len(spec.above) - 1 >= limit:
-                    new_sheet()
+            def new_sheet():
+                nonlocal ws, part, row_in_sheet
+                part += 1
+                ws = wb.add_worksheet(_safe_sheet_name(spec.name if part == 1 else f"{spec.name}_{part}", used))
+                r = 0
+                for above in spec.above:
+                    ws.write_row(r, 0, [_py(v) for v in above])
+                    r += 1
                 for out_c, i in enumerate(visible):
-                    v = cols[i][r]
-                    fmt = None
-                    if i in flag_idx and cols[flag_idx[i]][r]:
-                        fmt = f_diff
-                    elif status_idx == i:
-                        fmt = status_fmt.get(v)
-                    elif i in col_fmt:
-                        fmt = col_fmt[i]
-                    if v is None:
-                        if fmt is not None and fmt is not col_fmt.get(i):
-                            ws.write_blank(row_in_sheet, out_c, None, fmt)
-                        continue
-                    v = _py(v)
-                    if isinstance(v, str) and len(v) > 32767:
-                        v = v[:32767]
-                    ws.write(row_in_sheet, out_c, v, fmt)
-                row_in_sheet += 1
-            done += batch.num_rows
-            if progress:
+                    h_val = headers[i]
+                    if h_val is None or h_val == "":
+                        ws.write_blank(r, out_c, None, f_head)
+                    else:
+                        ws.write(r, out_c, h_val, f_head)
+                    width = max(8, min(40, len(str(h_val or "")) * 2 + 2))
+                    ws.set_column(out_c, out_c, width, col_fmt.get(i))
+                ws.freeze_panes(r + 1, 0)
+                row_in_sheet = r + 1
+
+            new_sheet()
+            for batch in tbl.to_batches(BATCH):
+                cols = [batch.column(i).to_pylist() for i in range(batch.num_columns)]
+                for r in range(batch.num_rows):
+                    if row_in_sheet - len(spec.above) - 1 >= limit:
+                        new_sheet()
+                    for out_c, i in enumerate(visible):
+                        v = cols[i][r]
+                        fmt = None
+                        if i in flag_idx and cols[flag_idx[i]][r]:
+                            fmt = f_diff
+                        elif status_idx == i:
+                            fmt = status_fmt.get(v)
+                        elif i in col_fmt:
+                            fmt = col_fmt[i]
+                        if v is None:
+                            if fmt is not None and fmt is not col_fmt.get(i):
+                                ws.write_blank(row_in_sheet, out_c, None, fmt)
+                            continue
+                        v = _py(v)
+                        if isinstance(v, str) and len(v) > 32767:
+                            v = v[:32767]
+                        ws.write(row_in_sheet, out_c, v, fmt)
+                    row_in_sheet += 1
+                done += batch.num_rows
+                if progress:
+                    progress(done, total)
+            if tbl.num_rows == 0 and progress:
                 progress(done, total)
-        if tbl.num_rows == 0 and progress:
-            progress(done, total)
-    wb.close()
+        wb.close()
+        ok = True
+    finally:
+        if not ok:
+            # Failure or user cancellation: release the file handle and never leave a partial file behind
+            try:
+                wb.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError:
+                pass
 
 
 _CSV_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r", "\n")

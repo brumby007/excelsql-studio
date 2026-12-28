@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QSplitter,
     QStatusBar,
     QTextBrowser,
@@ -29,9 +30,11 @@ from ..core.compare import CompareSpec
 from ..core.engine import Engine, EngineError, ExecResult, qi
 from ..core.exporter import SheetSpec, export_xlsx
 from ..core.loader import CSV_EXT, LoadOptions, SUPPORTED_EXT
+from ..core.progress import OperationCancelled
 from ..core.workspace import Workspace, WorkspaceSource, decode_arrow_table, encode_arrow_table
 from .compare_wizard import CompareWizardDialog
 from .import_dialog import ImportDialog
+from .progress_dialog import run_task
 from .result_view import ResultArea
 from .source_panel import SourcePanel
 from .sql_editor import SqlEditorArea
@@ -206,6 +209,14 @@ class MainWindow(QMainWindow):
         self.status_tables = QLabel("已加载 0 张表")
         self.status_mode = QLabel("模式：Oracle 兼容")
         sb.addWidget(self.status_msg, 1)
+        self.run_bar = QProgressBar(self)
+        self.run_bar.setFixedWidth(170)
+        self.run_bar.setFixedHeight(14)
+        self.run_bar.setTextVisible(False)
+        self.run_bar.setRange(0, 0)   # indeterminate busy animation while SQL is running
+        self.run_bar.setToolTip("SQL 正在执行中…（按 Esc 可取消）")
+        self.run_bar.setVisible(False)
+        sb.addPermanentWidget(self.run_bar)
         sb.addPermanentWidget(self.status_tables)
         sb.addPermanentWidget(self.status_mode)
 
@@ -273,17 +284,40 @@ class MainWindow(QMainWindow):
         dlg = ImportDialog(paths, parent=self)
         if dlg.exec() != ImportDialog.Accepted:
             return
-        loaded = 0
-        for it in dlg.selected_items():
-            try:
-                info = self.engine.add_source(it.path, it.sheet, it.table_name, it.options)
-                loaded += 1
-                self.result_area.append_log(f"已导入表「{info.name}」← {info.display_file}")
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "导入失败", f"{os.path.basename(it.path)} {it.sheet}：\n{exc}")
+        items = dlg.selected_items()
+        if not items:
+            return
+        n = len(items)
+        imported: list = []
+        errors: list[str] = []
+
+        def work(prog) -> None:
+            for i, it in enumerate(items):
+                sub = prog.slice(i / n, (i + 1) / n, prefix=f"[{i + 1}/{n}] {os.path.basename(it.path)} · ")
+                try:
+                    info = self.engine.add_source(
+                        it.path, it.sheet, it.table_name, it.options, progress=sub
+                    )
+                    imported.append(info)
+                except OperationCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{os.path.basename(it.path)} {it.sheet}：\n{exc}")
+
+        res = run_task(self, f"正在导入 Excel → 写入 DuckDB（共 {n} 张表）", work)
         self._sync_catalog()
-        if loaded:
-            self.status_msg.setText(f"✔ 成功导入 {loaded} 张表")
+        if res.cancelled:
+            self.status_msg.setText(f"已取消导入（已完成 {len(imported)}/{n} 张表）")
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "导入失败", str(res.error))
+            return
+        for info in imported:
+            self.result_area.append_log(f"已导入表「{info.name}」← {info.display_file}")
+        for err in errors:
+            QMessageBox.warning(self, "导入失败", err)
+        if imported:
+            self.status_msg.setText(f"✔ 成功导入 {len(imported)} 张表")
 
     def _sync_catalog(self) -> None:
         self.source_panel.refresh()
@@ -305,15 +339,23 @@ class MainWindow(QMainWindow):
         self.execute_from_editor(run_all=False)
 
     def preview_table(self, tname: str) -> None:
-        try:
-            res = self.engine.execute(f"SELECT * FROM {qi(tname)}", max_rows=200)
-            if res.table is not None:
-                total = self.engine.row_count(tname)
-                title = f"预览:{tname}" if total <= 200 else f"预览:{tname}(前200/{total:,})"
-                self.result_area.add_query_result(title, res.table, res.sql, res.duck_sql, res.elapsed)
-                self.status_msg.setText(f"✔ 预览表「{tname}」（共 {total:,} 行，显示前 {res.table.num_rows:,} 行）")
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "预览失败", str(exc))
+        task = run_task(
+            self,
+            f"正在读取表「{tname}」的前 200 行…",
+            lambda prog: self.engine.execute(f"SELECT * FROM {qi(tname)}", max_rows=200),
+        )
+        if task.cancelled:
+            self.status_msg.setText(f"已取消预览表「{tname}」")
+            return
+        if task.error is not None:
+            QMessageBox.warning(self, "预览失败", str(task.error))
+            return
+        res = task.value
+        if res.table is not None:
+            total = self.engine.row_count(tname)
+            title = f"预览:{tname}" if total <= 200 else f"预览:{tname}(前200/{total:,})"
+            self.result_area.add_query_result(title, res.table, res.sql, res.duck_sql, res.elapsed)
+            self.status_msg.setText(f"✔ 预览表「{tname}」（共 {total:,} 行，显示前 {res.table.num_rows:,} 行）")
 
     def execute_from_editor(self, run_all: bool = False) -> None:
         if self._worker is not None and self._worker.isRunning():
@@ -341,6 +383,7 @@ class MainWindow(QMainWindow):
         self.act_run.setEnabled(not running)
         self.act_run_all.setEnabled(not running)
         self.act_stop.setEnabled(running)
+        self.run_bar.setVisible(running)
         if running:
             self._run_timer.start()
             self.status_msg.setText("⏳ 正在执行 SQL… (按 Esc 可随时取消)")
@@ -491,48 +534,69 @@ class MainWindow(QMainWindow):
                 path += ".esql"
 
         all_tables = self.engine.tables()
-        derived_list: list[dict] = []
-        dirty_overrides: dict[str, str] = {}
-        for ti in all_tables:
-            if ti.source is None:
-                tbl = self.engine.query_arrow(f"SELECT * FROM {qi(ti.name)}")
-                derived_list.append({"name": ti.name, "parquet_b64": encode_arrow_table(tbl)})
-            elif ti.source.dirty:
-                tbl = self.engine.query_arrow(f"SELECT * FROM {qi(ti.name)}")
-                dirty_overrides[ti.name] = encode_arrow_table(tbl)
-
+        scripts = self.editor_area.export_scripts()
+        compares = [c.to_dict() for c in self.saved_compares]
+        mode = self.engine.mode
         views_list = [{"name": vname, "sql": vsql} for vname, vsql in self.engine.user_views()]
+        n_t = len(all_tables)
 
-        ws = Workspace(
-            sources=[
-                WorkspaceSource(
-                    path=ti.source.path,
-                    sheet=ti.source.sheet,
-                    name=ti.name,
-                    options=ti.source.options.to_dict(),
-                    col_overrides=dict(ti.source.col_overrides),
-                )
-                for ti in all_tables
-                if ti.source is not None
-            ],
-            scripts=self.editor_area.export_scripts(),
-            compares=[c.to_dict() for c in self.saved_compares],
-            mode=self.engine.mode,
-            derived_tables=derived_list,
-            dirty_overrides=dirty_overrides,
-            views=views_list,
-        )
-        try:
-            ws.save(path)
-            self.workspace_path = path
-            note = (
-                "（已一并保存中间表、视图与内存修改快照；原 Excel 文件未改动）"
-                if (derived_list or dirty_overrides or views_list)
-                else ""
+        def work(prog) -> tuple[list[dict], dict[str, str]]:
+            derived_list: list[dict] = []
+            dirty_overrides: dict[str, str] = {}
+            for i, ti in enumerate(all_tables):
+                sub = prog.slice(i / max(1, n_t), (i + 1) / max(1, n_t), prefix=f"表「{ti.name}」 · ")
+                if ti.source is None:
+                    sub.report(0.05, f"正在读取中间表「{ti.name}」…")
+                    tbl = self.engine.query_arrow(f"SELECT * FROM {qi(ti.name)}")
+                    sub.report(0.45, f"正在打包中间表「{ti.name}」（{tbl.num_rows:,} 行）…")
+                    sub.check()
+                    derived_list.append({"name": ti.name, "parquet_b64": encode_arrow_table(tbl)})
+                elif ti.source.dirty:
+                    sub.report(0.05, f"正在读取表「{ti.name}」的内存修改…")
+                    tbl = self.engine.query_arrow(f"SELECT * FROM {qi(ti.name)}")
+                    sub.report(0.45, f"正在打包表「{ti.name}」（{tbl.num_rows:,} 行）…")
+                    sub.check()
+                    dirty_overrides[ti.name] = encode_arrow_table(tbl)
+            prog.report(0.9, "正在写入工作区文件…")
+            prog.check()
+            ws = Workspace(
+                sources=[
+                    WorkspaceSource(
+                        path=ti.source.path,
+                        sheet=ti.source.sheet,
+                        name=ti.name,
+                        options=ti.source.options.to_dict(),
+                        col_overrides=dict(ti.source.col_overrides),
+                    )
+                    for ti in all_tables
+                    if ti.source is not None
+                ],
+                scripts=scripts,
+                compares=compares,
+                mode=mode,
+                derived_tables=derived_list,
+                dirty_overrides=dirty_overrides,
+                views=views_list,
             )
-            self.status_msg.setText(f"✔ 工作区已保存：{path}{note}")
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.critical(self, "保存工作区失败", str(exc))
+            ws.save(path)
+            prog.report(1.0, "工作区已写入磁盘")
+            return derived_list, dirty_overrides
+
+        res = run_task(self, "正在保存工作区", work)
+        if res.cancelled:
+            self.status_msg.setText("已取消保存工作区（未写入文件）")
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "保存工作区失败", str(res.error))
+            return
+        derived_list, dirty_overrides = res.value
+        self.workspace_path = path
+        note = (
+            "（已一并保存中间表、视图与内存修改快照；原 Excel 文件未改动）"
+            if (derived_list or dirty_overrides or views_list)
+            else ""
+        )
+        self.status_msg.setText(f"✔ 工作区已保存：{path}{note}")
 
     def _confirm_workspace_discard(self) -> bool:
         """Ask before replacing the current in-memory workspace when it has unsaved table edits."""
@@ -577,61 +641,98 @@ class MainWindow(QMainWindow):
         self.engine.last_view_sync_warnings = []
         missing: list[str] = []
         override_warns: list[str] = []
-        for s in ws.sources:
-            if not os.path.exists(s.path):
-                missing.append(s.path)
-                continue
-            try:
-                info = self.engine.add_source(
-                    s.path,
-                    s.sheet,
-                    s.name,
-                    LoadOptions.from_dict(s.options),
-                    replace=True,
-                    col_overrides=s.col_overrides,
-                )
-                if info.name in ws.dirty_overrides:
-                    self.engine.put_arrow_table(info.name, decode_arrow_table(ws.dirty_overrides[info.name]))
-                    info.dirty = True
-                else:
-                    override_warns.extend(self.engine.last_override_warnings)
-            except Exception as exc:  # noqa: BLE001
-                missing.append(f"{s.path} ({exc})")
+        loaded_src: list[str] = []
+        n_src = len(ws.sources)
+        n_der = len(ws.derived_tables)
+        src_span = 0.72 if n_der else 0.92
+        der_span = 0.20 if n_der else 0.0
 
-        for dt_item in ws.derived_tables:
-            dname = dt_item.get("name")
-            b64 = dt_item.get("parquet_b64")
-            if dname and b64:
+        def work(prog) -> None:
+            for i, s in enumerate(ws.sources):
+                sub = prog.slice(
+                    src_span * i / max(1, n_src),
+                    src_span * (i + 1) / max(1, n_src),
+                    prefix=f"[{i + 1}/{max(1, n_src)}] {os.path.basename(s.path)} · ",
+                )
+                if not os.path.exists(s.path):
+                    missing.append(s.path)
+                    continue
                 try:
-                    self.engine.put_arrow_table(dname, decode_arrow_table(b64))
+                    info = self.engine.add_source(
+                        s.path,
+                        s.sheet,
+                        s.name,
+                        LoadOptions.from_dict(s.options),
+                        replace=True,
+                        col_overrides=s.col_overrides,
+                        progress=sub,
+                    )
+                    if info.name in ws.dirty_overrides:
+                        sub.report(0.95, f"正在恢复表「{info.name}」的内存修改快照…")
+                        self.engine.put_arrow_table(info.name, decode_arrow_table(ws.dirty_overrides[info.name]))
+                        info.dirty = True
+                    else:
+                        override_warns.extend(self.engine.last_override_warnings)
+                    loaded_src.append(info.name)
+                except OperationCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    missing.append(f"{s.path} ({exc})")
+
+            for j, dt_item in enumerate(ws.derived_tables):
+                dname = dt_item.get("name")
+                b64 = dt_item.get("parquet_b64")
+                if not (dname and b64):
+                    continue
+                sub = prog.slice(
+                    src_span + der_span * j / max(1, n_der),
+                    src_span + der_span * (j + 1) / max(1, n_der),
+                    prefix=f"中间表「{dname}」 · ",
+                )
+                try:
+                    sub.report(0.05, f"正在解码中间表「{dname}」…")
+                    tbl = decode_arrow_table(b64)
+                    sub.report(0.55, f"正在写入 DuckDB 表「{dname}」（{tbl.num_rows:,} 行）…")
+                    self.engine.put_arrow_table(dname, tbl)
+                except OperationCancelled:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     missing.append(f"中间表 {dname} ({exc})")
 
-        pending_views = [v for v in ws.views if v.get("name") and v.get("sql")]
-        for _pass in range(max(1, len(pending_views))):
-            if not pending_views:
-                break
-            next_pending: list[dict] = []
-            progressed = False
+            pending_views = [v for v in ws.views if v.get("name") and v.get("sql")]
+            prog.report(0.94, f"正在重建 {len(pending_views)} 个视图…")
+            for _pass in range(max(1, len(pending_views))):
+                if not pending_views:
+                    break
+                next_pending: list[dict] = []
+                progressed = False
+                for v_item in pending_views:
+                    try:
+                        with self.engine.lock:
+                            self.engine.con.execute(v_item["sql"])
+                        progressed = True
+                    except Exception:  # noqa: BLE001
+                        next_pending.append(v_item)
+                pending_views = next_pending
+                if not progressed:
+                    break
             for v_item in pending_views:
-                try:
-                    with self.engine.lock:
-                        self.engine.con.execute(v_item["sql"])
-                    progressed = True
-                except Exception:  # noqa: BLE001
-                    next_pending.append(v_item)
-            pending_views = next_pending
-            if not progressed:
-                break
-        for v_item in pending_views:
-            missing.append(f"视图 {v_item.get('name')}（依赖对象不存在）")
+                missing.append(f"视图 {v_item.get('name')}（依赖对象不存在）")
+            prog.report(1.0, "工作区数据加载完成")
 
+        res = run_task(self, "正在打开工作区", work)
         self.editor_area.load_scripts(ws.scripts)
         self.saved_compares = [CompareSpec.from_dict(d) for d in ws.compares]
         idx = 0 if ws.mode == "oracle" else 1
         self.mode_combo.setCurrentIndex(idx)
         self.workspace_path = path
         self._sync_catalog()
+        if res.cancelled:
+            self.status_msg.setText(f"已取消打开工作区（已加载 {len(loaded_src)}/{n_src} 个数据源）")
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "打开工作区失败", str(res.error))
+            return
         if missing:
             QMessageBox.warning(self, "部分数据源未找到", "以下文件或表未能加载：\n" + "\n".join(missing))
         override_warns = list(dict.fromkeys(override_warns))

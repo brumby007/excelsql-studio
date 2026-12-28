@@ -9,6 +9,7 @@ import pyarrow as pa
 
 from .engine import Engine, EngineError, qi
 from .dialect import TranspileError
+from .progress import OperationCancelled, Progress, as_progress
 
 STATUS_COL = "比对结果"
 STATUSES = ["不一致", "仅左表", "仅右表", "一致"]
@@ -249,10 +250,12 @@ def _num_eq(ln: str, rn: str, exact: bool, tol: float, tol_dec: str | None) -> s
     )
 
 
-def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
+def run_compare(engine: Engine, spec: CompareSpec, progress: Progress | None = None) -> CompareResult:
+    p = as_progress(progress)
     t0 = time.perf_counter()
     if not spec.keys:
         raise EngineError("请至少设置一组关联键。")
+    p.report(0.02, "正在读取左右两侧的字段结构…")
     lsql = source_sql(engine, spec.left, spec.left_is_sql)
     rsql = source_sql(engine, spec.right, spec.right_is_sql)
     ltypes = {n.upper(): (n, t) for n, t in engine.describe_query(lsql)}
@@ -290,10 +293,13 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
     rk = [_key_expr("R." + qi(rt(b)[0]), rt(b)[1], spec) for _, b in spec.keys]
 
     warnings: list[str] = []
+    p.report(0.08, "正在检查关联键是否重复…")
+    p.check()
     with engine.lock:
         for side, sql, ks in (("左侧", lsql, lk), ("右侧", rsql, rk)):
             alias = "L" if side == "左侧" else "R"
             kx = ", ".join(ks)
+            p.report(None, f"正在检查{side}关联键是否重复…")
             n, nd = engine.con.execute(
                 f"SELECT count(*), count(DISTINCT ({kx})) FROM ({sql}) {alias}").fetchall()[0]
             if n != nd:
@@ -492,13 +498,19 @@ def run_compare(engine: Engine, spec: CompareSpec) -> CompareResult:
            f"R AS ({r_sel})\n"
            f"SELECT {', '.join(out_cols)}\nFROM L FULL OUTER JOIN R ON {on}\n"
            f"ORDER BY CASE {qi(STATUS_COL)} WHEN '不一致' THEN 1 WHEN '仅左表' THEN 2 WHEN '仅右表' THEN 3 ELSE 4 END")
+    p.check()
+    p.report(None, "正在执行比对查询（FULL OUTER JOIN，数据量大时请耐心等待）…")
     try:
         tbl = engine.query_arrow(sql)
     except Exception as e:  # noqa: BLE001
+        if p.cancelled:
+            raise OperationCancelled() from e
         raise EngineError(f"比对执行失败：{e}") from e
+    p.report(0.92, f"正在统计比对结果（共 {tbl.num_rows:,} 行）…")
     import pyarrow.compute as pc
     vc = pc.value_counts(tbl.column(STATUS_COL)).to_pylist() if tbl.num_rows else []
     summary = {s: 0 for s in STATUSES}
     for item in vc:
         summary[item["values"]] = item["counts"]
+    p.report(1.0, f"比对完成：共 {tbl.num_rows:,} 行")
     return CompareResult(tbl, summary, warnings, sql, highlight, hidden, time.perf_counter() - t0, spec)

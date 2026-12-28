@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.loader import LoadError, LoadOptions, list_sheets, load_sheet, table_name_for
+from .progress_dialog import run_task
 from .result_view import ArrowTableModel
 
 
@@ -181,12 +182,27 @@ class ImportDialog(QDialog):
         self._refresh_preview()
 
     def _populate(self, paths: list[str], preset_sheet: str | None, preset_table_name: str | None) -> None:
-        for p in paths:
-            try:
-                sheets = list_sheets(p)
-            except LoadError as exc:
-                QMessageBox.warning(self, "读取文件失败", str(exc))
-                continue
+        entries: list[tuple[str, list[str]]] = []
+        errors: list[str] = []
+        n = len(paths)
+
+        def work(prog) -> None:
+            for i, p in enumerate(paths):
+                prog.report(
+                    0.02 + 0.96 * i / max(1, n),
+                    f"正在读取工作簿信息（{i + 1}/{n}）：{os.path.basename(p)}",
+                )
+                prog.check()
+                try:
+                    entries.append((p, list_sheets(p)))
+                except LoadError as exc:
+                    errors.append(str(exc))
+            prog.report(1.0, "工作簿信息读取完成")
+
+        run_task(self, "正在读取 Excel 工作簿信息", work, grace_ms=200)
+        for msg in errors:
+            QMessageBox.warning(self, "读取文件失败", msg)
+        for p, sheets in entries:
             multi = len(sheets) > 1
             for s in sheets:
                 if preset_sheet is not None and s != preset_sheet:
@@ -235,27 +251,37 @@ class ImportDialog(QDialog):
         if row < 0 or row >= len(self._entries):
             return
         path, sheet = self._entries[row]
-        try:
-            ls = load_sheet(path, sheet, self.current_options(), use_cache=False)
-            sub = ls.table.slice(0, 30)
-            model = ArrowTableModel(sub, parent=self.preview_view)
-            self.preview_view.setModel(model)
-            types_str = "，".join(f"{f.name}:{f.type}" for f in list(ls.table.schema)[:6])
-            if ls.table.num_columns > 6:
-                types_str += " …"
-            notes: list[str] = []
-            if ls.ignored_trailing_cols:
-                notes.append(f"已自动忽略 {ls.ignored_trailing_cols} 列表外残留")
-            if ls.ignored_stray_rows:
-                notes.append(f"已忽略 {ls.ignored_stray_rows} 行尾部孤立残留")
-            if ls.skipped_empty_rows:
-                notes.append(f"已跳过 {ls.skipped_empty_rows} 行内部空行")
-            ignored_note = (" · " + "，".join(notes)) if notes else ""
-            self.preview_label.setText(
-                f"数据预览（{os.path.basename(path)} {sheet} — 共 {ls.table.num_rows:,} 行，{ls.table.num_columns} 列{ignored_note} | {types_str}）："
-            )
-        except Exception as exc:  # noqa: BLE001
-            self.preview_label.setText(f"预览失败：{exc}")
+        opts = self.current_options()
+        res = run_task(
+            self,
+            f"正在读取工作表预览：{os.path.basename(path)} {sheet}",
+            lambda prog: load_sheet(path, sheet, opts, use_cache=False, progress=prog),
+            grace_ms=150,
+        )
+        if res.cancelled:
+            self.preview_label.setText("已取消预览（可重新选择工作表或调整选项刷新）")
+            return
+        if res.error is not None:
+            self.preview_label.setText(f"预览失败：{res.error}")
+            return
+        ls = res.value
+        sub = ls.table.slice(0, 30)
+        model = ArrowTableModel(sub, parent=self.preview_view)
+        self.preview_view.setModel(model)
+        types_str = "，".join(f"{f.name}:{f.type}" for f in list(ls.table.schema)[:6])
+        if ls.table.num_columns > 6:
+            types_str += " …"
+        notes: list[str] = []
+        if ls.ignored_trailing_cols:
+            notes.append(f"已自动忽略 {ls.ignored_trailing_cols} 列表外残留")
+        if ls.ignored_stray_rows:
+            notes.append(f"已忽略 {ls.ignored_stray_rows} 行尾部孤立残留")
+        if ls.skipped_empty_rows:
+            notes.append(f"已跳过 {ls.skipped_empty_rows} 行内部空行")
+        ignored_note = (" · " + "，".join(notes)) if notes else ""
+        self.preview_label.setText(
+            f"数据预览（{os.path.basename(path)} {sheet} — 共 {ls.table.num_rows:,} 行，{ls.table.num_columns} 列{ignored_note} | {types_str}）："
+        )
 
     def selected_items(self) -> list[ImportItem]:
         opts = self.current_options()

@@ -9,7 +9,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QApplication,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -24,6 +23,8 @@ from PySide6.QtWidgets import (
 
 from ..core import coltypes
 from ..core.engine import ColumnTypeReport, Engine, qi
+from ..core.progress import OperationCancelled
+from .progress_dialog import run_task
 
 _WARN_COLOR = QColor("#D83B01")
 
@@ -185,14 +186,20 @@ class ColumnTypeDialog(QDialog):
         if not kind:
             self._set_preview(row, "")
             return
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            rep = self.engine.analyze_column_type(self.table, self._col_names[row], kind)
-        except Exception as exc:  # noqa: BLE001
-            self._set_preview(row, f"✖ {exc}", warn=True)
+        cname = self._col_names[row]
+        res = run_task(
+            self,
+            f"正在分析字段「{cname}」转换为 {coltypes.TARGETS.get(kind, kind)} …",
+            lambda prog: self.engine.analyze_column_type(self.table, cname, kind, progress=prog),
+            grace_ms=150,
+        )
+        if res.cancelled:
+            self._set_preview(row, "已取消分析")
             return
-        finally:
-            QApplication.restoreOverrideCursor()
+        if res.error is not None:
+            self._set_preview(row, f"✖ {res.error}", warn=True)
+            return
+        rep = res.value
         if coltypes.same_type(rep.old_type, rep.new_type):
             self._set_preview(row, f"当前已是 {coltypes.friendly_type(rep.new_type)}，无需更改")
             return
@@ -217,13 +224,35 @@ class ColumnTypeDialog(QDialog):
             QMessageBox.information(self, "未选择字段", "请先在「目标类型」列为要修改的字段选择目标类型。")
             return
 
+        n = len(pending)
+        analyzed: list[ColumnTypeReport] = []
+        analyze_error: list[str] = []
+
+        def analyze_all(prog) -> None:
+            for i, (_r, cname, kind) in enumerate(pending):
+                sub = prog.slice(i / n, (i + 1) / n, prefix=f"「{cname}」 · ")
+                try:
+                    analyzed.append(
+                        self.engine.analyze_column_type(self.table, cname, kind, progress=sub)
+                    )
+                except OperationCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    analyze_error.append(f"字段「{cname}」：{exc}")
+                    return
+
+        res = run_task(self, f"正在检查 {n} 个字段的转换结果", analyze_all)
+        if res.cancelled:
+            return
+        if analyze_error:
+            QMessageBox.critical(self, "无法转换", analyze_error[0])
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "无法转换", str(res.error))
+            return
+
         warnings: list[str] = []
-        for _r, cname, kind in pending:
-            try:
-                rep = self.engine.analyze_column_type(self.table, cname, kind)
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.critical(self, "无法转换", f"字段「{cname}」：{exc}")
-                return
+        for rep in analyzed:
             if coltypes.same_type(rep.old_type, rep.new_type):
                 continue
             if rep.failed or rep.leading_zero or rep.notes:
@@ -243,22 +272,37 @@ class ColumnTypeDialog(QDialog):
 
         errors: list[str] = []
         view_warns: list[str] = []
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            for _r, cname, kind in pending:
+        new_reports: list[ColumnTypeReport] = []
+        cancelled = False
+
+        def apply_all(prog) -> None:
+            nonlocal cancelled
+            for i, (_r, cname, kind) in enumerate(pending):
+                if prog.cancelled:
+                    cancelled = True
+                    break
+                sub = prog.slice(i / n, (i + 1) / n, prefix=f"「{cname}」 · ")
                 try:
-                    rep = self.engine.change_column_type(self.table, cname, kind)
+                    rep = self.engine.change_column_type(self.table, cname, kind, progress=sub)
+                except OperationCancelled:
+                    cancelled = True
+                    break
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{cname}: {exc}")
                     continue
                 view_warns.extend(self.engine.last_view_sync_warnings)
                 if not coltypes.same_type(rep.old_type, rep.new_type):
-                    self.reports.append(rep)
-        finally:
-            QApplication.restoreOverrideCursor()
+                    new_reports.append(rep)
+
+        res2 = run_task(self, f"正在转换 {n} 个字段的数据类型", apply_all)
+        self.reports.extend(new_reports)
+        if res2.error is not None and not errors:
+            errors.append(str(res2.error))
         # Accumulate warnings from every column so an earlier column breaking a view is
         # not overwritten by a later column's empty warning list.
         self.engine.last_view_sync_warnings = list(dict.fromkeys(view_warns))
         if errors:
             QMessageBox.critical(self, "部分字段更改失败", "\n".join(errors))
+        if res2.cancelled or cancelled:
+            self.accepted_with_cancel = True
         self.accept()

@@ -25,6 +25,8 @@ from dataclasses import dataclass, field, asdict
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from .progress import Progress, as_progress
+
 EXCEL_EXT = {".xlsx", ".xlsm", ".xls", ".xlsb", ".ods"}
 CSV_EXT = {".csv", ".txt", ".tsv"}
 SUPPORTED_EXT = EXCEL_EXT | CSV_EXT
@@ -193,7 +195,10 @@ def build_column(values: list, opts: LoadOptions) -> pa.Array:
     return pa.array([None if v is None else cell_to_text(v) for v in values], pa.string())
 
 
-def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
+def rows_to_table(rows: list[list], opts: LoadOptions, progress: Progress | None = None) -> LoadedSheet:
+    p = as_progress(progress)
+    p.report(0.02, f"正在解析表格结构（共 {len(rows):,} 行）…")
+    p.check()
     hr = max(1, int(opts.header_row)) - 1
     above = [list(r) for r in rows[:hr]]
     if len(rows) <= hr:
@@ -293,6 +298,8 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
                 width -= 1
             ignored_cols = max(0, non_empty_width - width)
 
+    p.report(0.25, f"已识别 {width} 列，正在检查空行与残留数据…")
+    p.check()
     # Zero-copy row width alignment: avoid allocating 1M lists when rows already match `width`!
     if any(len(r) != width for r in data):
         data = [
@@ -364,11 +371,16 @@ def rows_to_table(rows: list[list], opts: LoadOptions) -> LoadedSheet:
 
     header = header_ext[:width]
     names, originals = make_column_names(header, opts.normalize_names)
+    p.report(0.45, f"共 {width} 列 × {len(data):,} 行，正在推断列类型…")
+    p.check()
     cols = list(zip(*data)) if data else [() for _ in range(width)]
     arrays = []
     for i in range(width):
+        p.report(0.45 + 0.5 * i / max(1, width), f"正在推断列类型（{i + 1}/{width}）：{names[i]}")
+        p.check()
         col = list(cols[i]) if i < len(cols) else [None] * len(data)
         arrays.append(build_column(col, opts))
+    p.report(1.0, "表格解析完成")
     return LoadedSheet(
         pa.Table.from_arrays(arrays, names=names),
         originals,
@@ -398,13 +410,17 @@ def list_sheets(path: str) -> list[str]:
             pass
 
 
-def read_excel_sheet(path: str, sheet: str, opts: LoadOptions) -> LoadedSheet:
+def read_excel_sheet(path: str, sheet: str, opts: LoadOptions, progress: Progress | None = None) -> LoadedSheet:
+    p = as_progress(progress)
     from python_calamine import CalamineWorkbook
+    p.report(0.0, f"正在打开工作簿：{os.path.basename(path)}")
+    p.check()
     try:
         wb = CalamineWorkbook.from_path(path)
     except Exception as e:  # noqa: BLE001
         raise LoadError(f"无法打开文件：{path}\n{e}") from e
     try:
+        p.report(None, f"正在读取工作表「{sheet}」（calamine 解析中，大文件请稍候）…")
         rows = wb.get_sheet_by_name(sheet).to_python(skip_empty_area=False)
     except Exception as e:  # noqa: BLE001
         raise LoadError(f"读取工作表失败：{sheet}\n{e}") from e
@@ -413,7 +429,8 @@ def read_excel_sheet(path: str, sheet: str, opts: LoadOptions) -> LoadedSheet:
             wb.close()
         except Exception:  # noqa: BLE001
             pass
-    return rows_to_table(rows, opts)
+    p.report(0.42, f"已读取 {len(rows):,} 行，正在解析表格结构…")
+    return rows_to_table(rows, opts, progress=p.slice(0.42, 1.0))
 
 
 # --------------------------------------------------------------------------- csv
@@ -473,19 +490,36 @@ def _decode_bytes(raw: bytes) -> tuple[str, str]:
     return raw.decode("latin-1"), "latin-1"
 
 
-def read_csv(path: str, opts: LoadOptions) -> LoadedSheet:
+def read_csv(path: str, opts: LoadOptions, progress: Progress | None = None) -> LoadedSheet:
+    p = as_progress(progress)
+    p.report(0.0, f"正在读取 CSV 文件：{os.path.basename(path)}")
+    p.check()
     with open(path, "rb") as f:
-        text, enc = _decode_bytes(f.read())
+        raw = f.read()
+    p.report(0.08, "正在识别文本编码…")
+    text, enc = _decode_bytes(raw)
     sample = text[:65536]
     try:
         dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
         delim = dialect.delimiter
     except csv.Error:
         delim = "\t" if path.lower().endswith(".tsv") else ","
+    p.check()
+    p.report(None, f"正在解析 CSV 文本（{len(text):,} 字符）…")
     rows = list(csv.reader(io.StringIO(text), delimiter=delim))
     if opts.type_mode == "auto":
-        rows = [rows[i] if i < opts.header_row else [_guess(v) for v in rows[i]] for i in range(len(rows))]
-    ls = rows_to_table(rows, opts)
+        hr = opts.header_row
+        total_rows = len(rows)
+        out: list[list] = []
+        for i in range(total_rows):
+            if i % 5000 == 0:
+                p.report(0.25 + 0.25 * i / max(1, total_rows), f"正在识别 CSV 列类型（{i:,}/{total_rows:,} 行）…")
+                p.check()
+            row = rows[i]
+            out.append(row if i < hr else [_guess(v) for v in row])
+        rows = out
+    p.report(0.5, "正在生成数据表…")
+    ls = rows_to_table(rows, opts, progress=p.slice(0.5, 1.0))
     ls.csv_encoding = enc
     ls.csv_delimiter = delim
     return ls
@@ -569,11 +603,15 @@ def _decode_above_cell(obj):
     return val
 
 
-def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True) -> LoadedSheet:
+def load_sheet(
+    path: str, sheet: str, opts: LoadOptions, use_cache: bool = True, progress: Progress | None = None
+) -> LoadedSheet:
     """Load one sheet (sheet='' for CSV) into a LoadedSheet, using a parquet cache."""
     import json
     import pyarrow.parquet as pq
 
+    p = as_progress(progress)
+    p.report(0.02, f"正在检查文件：{os.path.basename(path)}")
     if not os.path.exists(path):
         raise LoadError(f"文件不存在：{path}")
     key = _cache_key(path, sheet, opts) if use_cache else None
@@ -582,11 +620,14 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
         mfile = os.path.join(cache_dir(), key + ".json")
         if os.path.exists(pfile) and os.path.exists(mfile):
             try:
+                p.report(0.15, "命中本地缓存，正在读取缓存数据…")
                 with open(mfile, "r", encoding="utf-8") as f:
                     meta = json.load(f)
                 above = [[_decode_above_cell(c) for c in r] for r in meta.get("above", [])]
+                table = pq.read_table(pfile)
+                p.report(1.0, f"已从缓存读取：{table.num_rows:,} 行 × {table.num_columns} 列")
                 return LoadedSheet(
-                    pq.read_table(pfile),
+                    table,
                     meta["original_names"],
                     above,
                     csv_encoding=meta.get("csv_encoding", "utf-8-sig"),
@@ -599,12 +640,13 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
                 pass
     ext = os.path.splitext(path)[1].lower()
     if ext in CSV_EXT:
-        ls = read_csv(path, opts)
+        ls = read_csv(path, opts, progress=p.slice(0.05, 0.88))
     elif ext in EXCEL_EXT:
-        ls = read_excel_sheet(path, sheet, opts)
+        ls = read_excel_sheet(path, sheet, opts, progress=p.slice(0.05, 0.88))
     else:
         raise LoadError(f"不支持的文件类型：{ext}")
     if key and ls.table.num_columns:
+        p.report(0.90, "正在写入本地缓存（下次打开更快）…")
         try:
             pq.write_table(ls.table, pfile)
             with open(mfile, "w", encoding="utf-8") as f:
@@ -623,4 +665,5 @@ def load_sheet(path: str, sheet: str, opts: LoadOptions, use_cache: bool = True)
                 )
         except Exception:  # noqa: BLE001
             pass
+    p.report(1.0, f"读取完成：{ls.table.num_rows:,} 行 × {ls.table.num_columns} 列")
     return ls

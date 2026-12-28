@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from ..core.compare import CompareResult, CompareSpec, run_compare, source_sql
 from ..core.engine import Engine, EngineError
+from .progress_dialog import run_task
 from .theme import code_font
 
 
@@ -363,17 +364,40 @@ class CompareWizardDialog(QDialog):
     def _on_run_compare(self) -> None:
         try:
             spec = self.build_spec()
-            self.result_data = run_compare(self.engine, spec)
-            self.accept()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "比对失败", str(exc))
+            return
+        res = run_task(
+            self,
+            f"正在执行数据比对：{spec.title}",
+            lambda prog: run_compare(self.engine, spec, progress=prog),
+            on_cancel=self.engine.interrupt,
+        )
+        if res.cancelled:
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "比对失败", str(res.error))
+            return
+        self.result_data = res.value
+        self.accept()
 
     def _on_export_sql(self) -> None:
         try:
             spec = self.build_spec()
-            cr = run_compare(self.engine, spec)
-            # Strip internal __diff_N flag columns for user-facing SQL readability
-            self.generated_sql_only = cr.sql
-            self.accept()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "生成 SQL 失败", str(exc))
+            return
+        res = run_task(
+            self,
+            f"正在生成比对 SQL：{spec.title}",
+            lambda prog: run_compare(self.engine, spec, progress=prog),
+            on_cancel=self.engine.interrupt,
+        )
+        if res.cancelled:
+            return
+        if res.error is not None:
+            QMessageBox.critical(self, "生成 SQL 失败", str(res.error))
+            return
+        # Strip internal __diff_N flag columns for user-facing SQL readability
+        self.generated_sql_only = res.value.sql
+        self.accept()
